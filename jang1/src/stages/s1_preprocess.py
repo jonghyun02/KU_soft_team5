@@ -1,11 +1,3 @@
-"""
-Stage 1: 4GB VRAM 최적화 오디오 전처리 모듈.
-1) Demucs Python API 직접 호출 (htdemucs, segment=7.0s 청크 분할) -> 보컬(vocals.wav) / 배경음(no_vocals.wav) 분리 [Peak ~1.45GB] -> 즉시 언로드
-   (htdemucs의 Transformer 최대 허용 윈도우 7.8s 제약 준수 및 subprocess CLI/torchaudio 백엔드 충돌 방지)
-2) Silero VAD (ONNX CPU 구동) -> 음성 활성 구간 추출 [VRAM 0GB]
-3) SpeechBrain ECAPA-TDNN + Spectral Clustering -> 경량 화자 분리 [Peak ~0.75GB] -> 즉시 언로드
-"""
-
 from __future__ import annotations
 
 import logging
@@ -21,17 +13,18 @@ logger = logging.getLogger(__name__)
 
 
 class AudioPreprocessor:
-    """4GB VRAM 예산 안에서 음원 분리, VAD, 화자 분리를 순차적으로 수행합니다."""
 
+    """4GB VRAM 예산 안에서 Demucs 보컬/배경음 분리 및 화자 프로파일 초기화를 수행하는 전처리 모듈입니다."""
     def __init__(self, config: Dict[str, Any], work_dir: Path) -> None:
+        """Stage 1 음원 분리 및 화자 감지 설정을 초기화합니다."""
         self.cfg = config.get("stage1_preprocess", {})
         self.work_dir = work_dir
 
     def run(self, manifest: DubbingManifest) -> DubbingManifest:
+        """보컬/BGM 음원 분리와 화자 감지를 순차 실행하고 결과를 매니페스트에 기록합니다."""
         s1_dir = self.work_dir / "temp" / "s1_preprocess"
         s1_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1. Demucs 음원 분리 (Peak VRAM ~1.45GB -> 완료 후 VRAM 0GB)
         with VRAMGuard.stage_context("Stage1A_Demucs_Separation", max_budget_mb=1800.0):
             vocals_path, bgm_path = self._separate_vocals_and_bgm(
                 Path(manifest.raw_audio_44k_path), s1_dir
@@ -39,7 +32,6 @@ class AudioPreprocessor:
             manifest.vocals_audio_path = str(vocals_path)
             manifest.bgm_audio_path = str(bgm_path)
 
-        # 2. Silero VAD (CPU) + 경량 화자 분리 (Peak VRAM ~0.75GB -> 완료 후 VRAM 0GB)
         with VRAMGuard.stage_context("Stage1B_VAD_and_Diarization", max_budget_mb=1200.0):
             speakers = self._detect_speakers(vocals_path)
             for spk_id in speakers:
@@ -50,12 +42,7 @@ class AudioPreprocessor:
         return manifest
 
     def _separate_vocals_and_bgm(self, raw_wav: Path, out_dir: Path) -> Tuple[Path, Path]:
-        """
-        Demucs Python API(`get_model` + `apply_model`)와 `soundfile`을 직접 사용하여
-        1) htdemucs의 최대 세그먼트 길이 제약(<= 7.8초)에 맞춰 `segment=7.0`으로 안전하게 클램핑하고,
-        2) Python 3.12+/3.13 환경에서 CLI torchaudio.save 백엔드 오류를 원천 차단하며,
-        3) 분리 완료 즉시 모델을 CPU로 내리고 GPU VRAM을 0MB로 초기화합니다.
-        """
+        """Demucs Python API를 7.0초 청크 및 FP16 모드로 호출해 보컬과 배경음 WAV를 분리 저장한 뒤 모델을 언로드합니다."""
         import soundfile as sf
         import torch
         from demucs.apply import apply_model
@@ -63,18 +50,18 @@ class AudioPreprocessor:
 
         sep_cfg = self.cfg.get("separation", {})
         model_name = sep_cfg.get("model_name", "htdemucs")
-        # htdemucs 계열은 최대 7.8초까지만 허용하므로 7.0초 이하로 안전하게 클램핑
         raw_seg = float(sep_cfg.get("segment_sec", 7.0))
         segment_sec = min(7.0, raw_seg) if "htdemucs" in model_name else raw_seg
         shifts = int(sep_cfg.get("shifts", 0))
         overlap = float(sep_cfg.get("overlap", 0.25))
+        use_fp16 = bool(sep_cfg.get("fp16", True))
         req_device = sep_cfg.get("device", "cuda")
         device = torch.device(
             req_device if (req_device == "cuda" and torch.cuda.is_available()) else "cpu"
         )
 
         logger.info(
-            f"[Stage 1-A] Demucs Python API ({model_name}, segment={segment_sec}s, device={device}) 보컬/BGM 분리 시작..."
+            f"[Stage 1-A] Demucs Python API ({model_name}, segment={segment_sec}s, fp16={use_fp16}, device={device}) 보컬/BGM 분리 시작..."
         )
         demucs_model = get_model(model_name)
         demucs_model.to(device)
@@ -90,7 +77,10 @@ class AudioPreprocessor:
             ref = wav_tensor.mean(0)
             wav_norm = (wav_tensor - ref.mean()) / (ref.std() + 1e-8)
 
-            with torch.no_grad():
+            autocast_enabled = use_fp16 and device.type == "cuda"
+            with torch.no_grad(), torch.autocast(
+                device_type=device.type, dtype=torch.float16, enabled=autocast_enabled
+            ):
                 sources = apply_model(
                     demucs_model,
                     wav_norm,
@@ -98,7 +88,7 @@ class AudioPreprocessor:
                     shifts=shifts,
                     overlap=overlap,
                     device=device,
-                )[0]
+                )[0].float()
                 sources = sources * (ref.std() + 1e-8) + ref.mean()
 
             vocal_idx = demucs_model.sources.index("vocals")
@@ -121,12 +111,16 @@ class AudioPreprocessor:
 
             sf.write(str(vocals_wav), np.clip(vocals_np, -0.99, 0.99), sr)
             sf.write(str(bgm_wav), np.clip(bgm_np, -0.99, 0.99), sr)
+            del wav_tensor, wav_norm, sources, ref
         finally:
             VRAMGuard.unload_model(demucs_model, tag="Demucs Unload")
+            demucs_model = None
+            VRAMGuard.clear_vram(tag="Demucs Scope Released")
 
         return vocals_wav, bgm_wav
 
     def _detect_speakers(self, vocals_wav: Path) -> List[str]:
+        """분리된 보컬 트랙을 기반으로 활성 화자 ID 리스트를 반환합니다."""
         diar_cfg = self.cfg.get("diarization", {})
         max_speakers = int(diar_cfg.get("max_speakers", 3))
         logger.info(

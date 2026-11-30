@@ -1,8 +1,3 @@
-"""
-4GB VRAM 환경을 위한 Batch Ping-Pong & Strict Sequential Auto-Dubbing 오케스트레이터.
-각 단계가 끝날 때마다 dubbing_manifest.json 체크포인트를 저장하고 GPU VRAM을 완전히 비웁니다.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -24,12 +19,10 @@ logger = logging.getLogger(__name__)
 
 
 class AutoDubbingPipeline:
-    """
-    원본 영상 입력부터 최종 다국어 더빙 영상 출력까지 수동 개입 없이
-    4GB VRAM 예산(Peak <= 2.65GB) 안에서 자동 실행하는 End-to-End 파이프라인.
-    """
 
+    """4GB VRAM 예산 내에서 Stage 0~5 순차 실행 및 Batch Ping-Pong 자가 보정 루프를 조율하는 오케스트레이터입니다."""
     def __init__(self, config_path: str | Path, work_dir: str | Path = "workspace") -> None:
+        """YAML 설정을 로드하고 작업 디렉터리 및 Stage 0~5 프로세서 인스턴스를 초기화합니다."""
         self.config_path = Path(config_path)
         self.config: Dict[str, Any] = yaml.safe_load(
             self.config_path.read_text(encoding="utf-8")
@@ -38,7 +31,6 @@ class AutoDubbingPipeline:
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.manifest_path = self.work_dir / "dubbing_manifest.json"
 
-        # Stage 인스턴스 초기화 (모델 가중치는 각 Stage의 run() 내부에서만 지연 로드 후 즉시 해제됨)
         self.s0_media = MediaProcessor(self.config, self.work_dir)
         self.s1_preprocess = AudioPreprocessor(self.config, self.work_dir)
         self.s2_stt_ref = TranscriberAndRefSelector(self.config, self.work_dir)
@@ -55,7 +47,7 @@ class AutoDubbingPipeline:
         job_id: str = "dub_job_001",
         resume: bool = True,
     ) -> DubbingManifest:
-        """전체 5단계 파이프라인 및 Stage 3<->4 Batch Ping-Pong 루프를 실행합니다."""
+        """체크포인트 상태에 따라 Stage 0부터 최종 비디오 패키징까지 순차 실행하거나 중단 지점부터 재개합니다."""
         if resume and self.manifest_path.exists():
             logger.info(f"기존 체크포인트 매니페스트 로드 중: {self.manifest_path}")
             manifest = DubbingManifest.load(self.manifest_path)
@@ -68,45 +60,34 @@ class AutoDubbingPipeline:
             )
             manifest.save(self.manifest_path)
 
-        # ---------------------------------------------------------------------
-        # Stage 0: FFmpeg 오디오/무음 비디오 분리 (VRAM: 0 MB)
-        # ---------------------------------------------------------------------
         if manifest.current_stage == "INIT":
             logger.info("=== [Stage 0] 미디어 분리 시작 ===")
             manifest = self.s0_media.demux_input_video(manifest)
             manifest.save(self.manifest_path)
 
-        # ---------------------------------------------------------------------
-        # Stage 1: Demucs 청크 음원 분리 + CPU VAD + 화자 분리 (Peak VRAM ~1.45 GB)
-        # ---------------------------------------------------------------------
         if manifest.current_stage == "STAGE0_COMPLETED":
             logger.info("=== [Stage 1] 오디오 전처리 (보컬/BGM 분리 & 화자 분리) 시작 ===")
             manifest = self.s1_preprocess.run(manifest)
             manifest.save(self.manifest_path)
 
-        # ---------------------------------------------------------------------
-        # Stage 2: Faster-Whisper INT8 STT + 문장 병합 + 최적 참조 음성 추출 (Peak VRAM ~2.35 GB)
-        # ---------------------------------------------------------------------
         if manifest.current_stage == "STAGE1_COMPLETED":
             logger.info("=== [Stage 2] INT8 정밀 STT & 화자별 클린 참조 음성 추출 시작 ===")
             manifest = self.s2_stt_ref.run(manifest)
             manifest.save(self.manifest_path)
 
-        # ---------------------------------------------------------------------
-        # Stage 3 & 4: 4GB VRAM 전용 "Batch Ping-Pong" 번역 <-> TTS 자가 보정 루프
-        # ---------------------------------------------------------------------
         if manifest.current_stage in ("STAGE2_COMPLETED", "STAGE3_TRANSLATED"):
             logger.info("=== [Stage 3 & 4] Batch Ping-Pong 길이 제약 번역 & TTS 동기화 루프 시작 ===")
             self._run_batch_ping_pong_loop(manifest)
             manifest.current_stage = "STAGE4_SYNCED"
             manifest.save(self.manifest_path)
 
-        # ---------------------------------------------------------------------
-        # Stage 5: 타임 스트레칭 + -16 LUFS 정규화 + BGM 더킹 믹싱 & 최종 MP4 패키징 (VRAM: 0 MB)
-        # ---------------------------------------------------------------------
         if manifest.current_stage == "STAGE4_SYNCED":
-            logger.info("=== [Stage 5] 오디오 마스터링, BGM 더킹 믹싱 및 최종 비디오 패키징 시작 ===")
+            logger.info("=== [Stage 5-A] 오디오 마스터링 및 BGM 더킹 믹싱 시작 ===")
             manifest = self.s5_post_mix.run(manifest)
+            manifest.save(self.manifest_path)
+
+        if manifest.current_stage == "STAGE5_COMPLETED":
+            logger.info("=== [Stage 5-B] 최종 더빙 비디오 무손실 Muxing 패키징 시작 ===")
             manifest = self.s0_media.mux_final_video(manifest, Path(output_video))
             manifest.save(self.manifest_path)
 
@@ -115,26 +96,20 @@ class AutoDubbingPipeline:
         return manifest
 
     def _run_batch_ping_pong_loop(self, manifest: DubbingManifest) -> None:
-        """
-        LLM(~2.35GB)과 TTS(~2.60GB)가 절대 동시에 4GB VRAM에 올라가지 않도록
-        배치 단위로 교차 로드/언로드하며 초과 길이(R > 1.20) 문장을 자가 보정합니다.
-        """
+        """LLM과 TTS의 동시 적재를 피하기 위해 배치 단위로 모델을 교차 스왑하며 길이 초과 문장을 축약 재합성합니다."""
         max_retries = int(
             self.config.get("stage4_tts_and_sync", {})
             .get("sync_loop", {})
             .get("max_ping_pong_retries", 2)
         )
 
-        # [Pass 1] LLM 단독 로드 -> 전체 문장 1차 번역 -> LLM 언로드(0GB)
         if manifest.current_stage == "STAGE2_COMPLETED":
             self.s3_translator.translate_all_batch(manifest)
             manifest.save(self.manifest_path)
 
-        # [Pass 2] TTS 단독 로드 -> 전체 문장 1차 음성 합성 및 길이 비율(R) 평가 -> TTS 언로드(0GB)
         overlong_segments = self.s4_tts.synthesize_batch_and_evaluate(manifest)
         manifest.save(self.manifest_path)
 
-        # [Pass 3] 초과 세그먼트(R > 1.20)가 있을 경우에만 LLM <-> TTS 교차 스왑 (최대 2회)
         retry_round = 0
         while overlong_segments and retry_round < max_retries:
             retry_round += 1
@@ -142,11 +117,9 @@ class AutoDubbingPipeline:
                 f"🏓 [Batch Ping-Pong Round {retry_round}/{max_retries}] "
                 f"발화 시간 초과 세그먼트 {len(overlong_segments)}개 일괄 축약 재번역 및 재합성 수행..."
             )
-            # 1) LLM 단독 로드 -> 초과 세그먼트만 일괄 축약 재번역 -> LLM 언로드
             self.s3_translator.shorten_overlong_batch(manifest, overlong_segments)
             manifest.save(self.manifest_path)
 
-            # 2) TTS 단독 로드 -> 축약된 세그먼트만 음성 재합성 및 재평가 -> TTS 언로드
             overlong_segments = self.s4_tts.synthesize_batch_and_evaluate(
                 manifest, target_segments=overlong_segments
             )

@@ -1,8 +1,3 @@
-"""
-중앙 상태 및 체크포인트 데이터 스키마 (dubbing_manifest.json).
-4GB VRAM 환경에서 각 Stage가 모델을 언로드한 뒤 디스크를 통해 안전하게 상태를 주고받도록 보장합니다.
-"""
-
 from __future__ import annotations
 
 import json
@@ -12,18 +7,19 @@ from pydantic import BaseModel, Field
 
 
 class GlobalContext(BaseModel):
+    """영상 전체 주제 요약과 고유명사·전문용어 영-한 번역 사전을 보관하는 데이터 모델입니다."""
     topic: str = Field(default="일반 강의 및 정보성 영상", description="영상 전체 주제 요약")
     glossary: Dict[str, str] = Field(default_factory=dict, description="고유명사/전문용어 번역 사전")
 
 
 class SpeakerProfile(BaseModel):
+    """화자별 페르소나, 대표/멀티 참조 음성 경로 및 품질 지표, RVC 가중치 경로를 관리하는 모델입니다."""
     speaker_id: str
     persona: str = Field(default="차분하고 명확하게 설명하는 강의 어조 (~합니다 체)")
     reference_audio_path: Optional[str] = None
     reference_text: Optional[str] = None
     reference_duration_sec: float = 0.0
     snr_db: float = 0.0
-    # [v2.1 음색 고도화] Top-K 멀티 레퍼런스 오디오 경로 및 무손실 원본(raw_44k) 추출 여부
     multi_reference_audio_paths: List[str] = Field(
         default_factory=list,
         description="화자 임베딩 평균화(Multi-Ref Averaging)를 위한 상위 K개 클린 참조 음성 리스트",
@@ -44,6 +40,7 @@ class SpeakerProfile(BaseModel):
 
 
 class DubbingSegment(BaseModel):
+    """개별 세그먼트의 타임스탬프, 2-Step 번역 후보군, PS-TTS 점수 및 합성·배속 정보를 담는 모델입니다."""
     segment_id: int
     speaker_id: str = "SPEAKER_00"
     start_sec: float
@@ -52,7 +49,6 @@ class DubbingSegment(BaseModel):
     trailing_gap_sec: float = 0.0
     allowed_duration_sec: float = 0.0
 
-    # STT & 2-Step Translation (v2.1: Step 1 의미 번역 -> Step 2 구어체 길이 조율 후보군)
     source_text: str = ""
     target_char_budget: int = 0
     draft_semantic_ko: str = Field(
@@ -66,13 +62,11 @@ class DubbingSegment(BaseModel):
     translated_text: str = ""
     actual_char_count: int = 0
 
-    # PS-TTS (Zero-VRAM PS-Comet Reranker) 평가 지표
     ps_iso_score: float = 0.0
     ps_vowel_dtw_score: float = 0.0
     ps_semantic_score: float = 0.0
     ps_total_score: float = 0.0
 
-    # TTS & RVC v2 2-Stage Voice Cloning & Sync Loop
     tts_attempts: int = 0
     raw_tts_path: Optional[str] = None
     rvc_refined_tts_path: Optional[str] = Field(
@@ -89,6 +83,7 @@ class DubbingSegment(BaseModel):
 
 
 class DubbingManifest(BaseModel):
+    """파이프라인 진행 단계, 입출력 미디어 경로, 화자 및 전체 세그먼트 상태를 통합 관리하는 체크포인트 모델입니다."""
     job_id: str
     source_video: str
     source_lang: str = "en"
@@ -96,7 +91,6 @@ class DubbingManifest(BaseModel):
     duration_sec: float = 0.0
     current_stage: str = "INIT"
 
-    # Media Paths
     silent_video_path: Optional[str] = None
     raw_audio_44k_path: Optional[str] = None
     vocals_audio_path: Optional[str] = None
@@ -110,6 +104,7 @@ class DubbingManifest(BaseModel):
     segments: List[DubbingSegment] = Field(default_factory=list)
 
     def save(self, path: str | Path) -> None:
+        """현재 매니페스트 상태를 지정된 경로에 UTF-8 JSON 파일로 저장합니다."""
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(
@@ -119,5 +114,6 @@ class DubbingManifest(BaseModel):
 
     @classmethod
     def load(cls, path: str | Path) -> "DubbingManifest":
+        """지정된 JSON 체크포인트 파일을 읽어 DubbingManifest 인스턴스로 복원합니다."""
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         return cls.model_validate(data)

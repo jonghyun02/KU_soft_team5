@@ -1,8 +1,3 @@
-"""
-PS-TTS (Phonetic Synchronization in Text-to-Speech) Prototype Package.
-Reference: Hong, Song et al. (GIST & AunionAI), arXiv:2604.09111v4
-"""
-
 from pstts.phonetic_dtw import (
     VowelViseme,
     extract_english_vowels,

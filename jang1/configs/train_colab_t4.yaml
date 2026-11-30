@@ -1,10 +1,3 @@
-# ============================================================================
-# [EN -> KO 전용] Google Colab Tesla T4 (15GB VRAM) 파인튜닝 최적화 설정
-# - Dynamic Batching (Token/Audio-Duration Bucket Sampler + auto_find_batch_size)
-# - Dynamic Cosine Learning Rate Scheduling (Warmup + Cosine Annealing + Min-LR Floor)
-# - 3-Stage Safe Model Saving & Checkpoint Export (LoRA / FP16 / GGUF Q4_K_M)
-# ============================================================================
-
 hardware_profile:
   name: "colab_tesla_t4_15gb_en2ko_trainer"
   direction: "en_to_ko"
@@ -12,9 +5,6 @@ hardware_profile:
   vram_limit_gb: 15.0
   mixed_precision: "fp16"
 
-# ----------------------------------------------------------------------------
-# 1. [EN -> KO] 길이 제약 구어체 더빙 번역기 파인튜닝 (Unsloth + Qwen2.5-3B QLoRA)
-# ----------------------------------------------------------------------------
 llm_finetuning:
   framework: "unsloth_qlora"
   base_model: "unsloth/Qwen2.5-3B-Instruct-bnb-4bit"
@@ -22,7 +12,7 @@ llm_finetuning:
     primary_ted_talks: "msarmi9/korean-english-multitarget-ted-talks-task"
     secondary_kovost: "Bingsu/ko_en_translation"
     sample_size: 8000
-    eval_split_ratio: 0.05           # 5% 검증 세트로 Best Eval Loss 체크포인트 자동 선택
+    eval_split_ratio: 0.05
     korean_syllables_per_sec: 4.9
   max_seq_length: 2048
   load_in_4bit: true
@@ -42,30 +32,27 @@ llm_finetuning:
       - "up_proj"
       - "down_proj"
 
-  # [다이나믹 배치 설정] 토큰 길이 버킷 그룹핑 + OOM 방지 동적 배치 크기 조절
   dynamic_batching:
     enabled: true
     sampler_type: "DynamicTokenBudgetBatchSampler"
     group_by_length: true
     length_column_name: "length"
     auto_find_batch_size: true
-    max_tokens_per_batch: 4096       # T4 VRAM 예산 내 최대 토큰 버킷 크기
+    max_tokens_per_batch: 4096
     max_sentences_per_batch: 16
     initial_per_device_batch_size: 8
     gradient_accumulation_steps: 2
 
-  # [다이나믹 코사인 러닝레이트 스케줄링 설정]
   dynamic_lr_scheduler:
     lr_scheduler_type: "cosine_with_restarts"
     peak_learning_rate: 0.0002
-    warmup_ratio: 0.08               # 전체 스텝의 8% 선형 웜업
-    min_lr_ratio: 0.05               # 최소 학습률 하한선 (Peak LR의 5% = 1e-5)
-    num_cycles: 0.5                  # 코사인 반주기 부드러운 감쇠
+    warmup_ratio: 0.08
+    min_lr_ratio: 0.05
+    num_cycles: 0.5
     num_train_epochs: 2
     optim: "adamw_8bit"
     weight_decay: 0.01
 
-  # [모델 체크포인트 저장 및 GGUF 익스포트 설정]
   checkpoint_and_export:
     save_strategy: "steps"
     save_steps: 100
@@ -79,9 +66,6 @@ llm_finetuning:
       output_filename: "models/qwen2.5-3b-en2ko-dubbing.Q4_K_M.gguf"
     google_drive_backup_dir: "/content/drive/MyDrive/AI_Auto_Dubbing_Models"
 
-# ----------------------------------------------------------------------------
-# 2. [EN -> KO] 원화자 음색 복제 & 한국어 발음 안정화 파인튜닝 (GPT-SoVITS v2)
-# ----------------------------------------------------------------------------
 tts_finetuning:
   framework: "gpt_sovits_v2"
   cross_lingual_mode: "en_speaker_to_ko_speech"
@@ -96,19 +80,17 @@ tts_finetuning:
     asr_model: "faster-whisper-large-v3-turbo"
     asr_lang: "en"
 
-  # [오디오 프레임 길이 기반 다이나믹 버킷 배치 설정]
   dynamic_audio_batching:
     enabled: true
     sampler_type: "DynamicAudioBucketBatchSampler"
-    max_batch_duration_sec: 48.0     # 한 배치 내 총 오디오 재생 시간 합계 상한 (3초 클립은 16개, 9초 클립은 5개 동적 묶음)
+    max_batch_duration_sec: 48.0
     min_batch_size: 2
     max_batch_size: 16
 
-  # [다이나믹 코사인 러닝레이트 스케줄링 설정]
   dynamic_lr_scheduler:
     scheduler_type: "cosine_annealing_warmup"
-    warmup_ratio: 0.10               # 초기 10% 스텝 선형 웜업
-    eta_min_ratio: 0.05              # 코사인 감쇠 하한선 (초기 LR의 5%)
+    warmup_ratio: 0.10
+    eta_min_ratio: 0.05
     sovits_initial_lr: 0.0001
     gpt_initial_lr: 0.002
 
@@ -122,7 +104,6 @@ tts_finetuning:
     dpo_training: false
     fp16_run: true
 
-  # [옵티마이저 제거 & FP16 압축 가중치 저장 설정]
   checkpoint_and_export:
     strip_optimizer_states: true
     convert_weights_to_fp16: true

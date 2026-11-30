@@ -1,10 +1,3 @@
-"""
-AI 자동 더빙 파이프라인 CLI 엔트리포인트 (4GB VRAM 로컬 추론 모드).
-
-사용 예시:
-    python main.py --input workspace/input/lecture.mp4 --output workspace/output/dubbed_ko.mp4 --source-lang en --target-lang ko
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -16,6 +9,7 @@ from src.pipeline import AutoDubbingPipeline
 
 
 def parse_args() -> argparse.Namespace:
+    """CLI 실행 인자(입력/출력 경로, 원본/목표 언어, 설정 파일, 재개 옵션 등)를 파싱하여 반환합니다."""
     parser = argparse.ArgumentParser(
         description="4GB VRAM 로컬 추론 & Colab T4 파인튜닝 기반 AI 자동 더빙 파이프라인"
     )
@@ -64,6 +58,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    """로깅을 초기화하고 AutoDubbingPipeline을 생성하여 전체 더빙 파이프라인을 실행합니다."""
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",

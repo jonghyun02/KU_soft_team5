@@ -1,12 +1,3 @@
-"""
-Zero-VRAM PS-Comet Multi-Candidate Reranker (100% CPU, 0MB GPU VRAM).
-GIST·AunionAI의 PS-TTS / PS-Comet 논문(arXiv:2604.09111v4)의 다목적 최적화 함수를
-4GB VRAM 로컬 추론 환경에 맞게 경량화하여 K개의 한국어 번역 후보 중 최적의 1개를 선정합니다.
-
-결합 목적 함수:
-    Score(k) = alpha * S_iso(k) + beta * S_ps(k) + gamma * S_sem(k)
-"""
-
 from __future__ import annotations
 
 import re
@@ -23,30 +14,26 @@ from src.utils.audio_metrics import count_korean_dubbing_syllables
 
 @dataclass
 class CandidateScore:
-    """개별 한국어 더빙 후보 문장에 대한 다목적 평가 리포트."""
+    """개별 한국어 번역 후보의 음절 수 및 등시성(S_iso)·입모양(S_ps)·의미 보존(S_sem)·총점 평가 결과를 담는 데이터클래스입니다."""
     candidate_id: int
     korean_text: str
     syllable_count: int
     target_syllables: int
-    s_iso: float               # ① 발화 길이(Isochrony) 및 문장 내 호흡점(Pause) 일치 점수 [0~1]
-    s_ps: float                # ② 영-한 모음 개구도/원순성 DTW 입모양 동기화 점수 [0~1]
-    s_sem: float               # ③ 전문용어(Glossary)/숫자 보존 및 어휘 의미 보존 점수 [0~1]
-    total_score: float         # 가중 합산 최종 점수 (alpha*S_iso + beta*S_ps + gamma*S_sem)
+    s_iso: float
+    s_ps: float
+    s_sem: float
+    total_score: float
     vowel_sequence_ko: str = ""
     pause_ratio_ko: Optional[float] = None
     matched_glossary_terms: List[str] = field(default_factory=list)
 
 
 class ZeroVRAMPSReranker:
-    """
-    4GB VRAM을 전혀 소모하지 않고(100% CPU) K개의 한국어 번역 후보 중에서
-    [발화 길이/호흡(S_iso) + 모음 입모양 DTW(S_ps) + 의미 보존(S_sem)]이 가장 뛰어난 후보를 선정합니다.
-    """
 
-    # 도메인별 가중치 프리셋
+    """GPU VRAM 소모 없이 길이·호흡, 영-한 모음 DTW, 전문용어·의미 합의도를 결합해 최적 더빙 대사를 선정하는 리랭커입니다."""
     PRESETS = {
-        "lecture_slide": (0.50, 0.15, 0.35),     # 슬라이드/화면 중심 강의 (길이/호흡 및 의미 정확도 최우선)
-        "closeup_interview": (0.40, 0.35, 0.25), # 인물 얼굴 클로즈업 인터뷰 (모음 DTW 입모양 비중 강화)
+        "lecture_slide": (0.50, 0.15, 0.35),
+        "closeup_interview": (0.40, 0.35, 0.25),
         "balanced": (0.45, 0.25, 0.30),
     }
 
@@ -58,6 +45,7 @@ class ZeroVRAMPSReranker:
         gamma: Optional[float] = None,
         korean_sps: float = 4.9,
     ) -> None:
+        """영상 도메인 모드 프리셋 또는 사용자 지정 가중치(alpha, beta, gamma)와 발화 속도를 설정합니다."""
         preset_a, preset_b, preset_g = self.PRESETS.get(mode, self.PRESETS["balanced"])
         self.alpha = alpha if alpha is not None else preset_a
         self.beta = beta if beta is not None else preset_b
@@ -73,24 +61,19 @@ class ZeroVRAMPSReranker:
         source_pause_ratio: Optional[float] = None,
         glossary: Optional[Dict[str, str]] = None,
     ) -> List[CandidateScore]:
-        """
-        영어 원문과 K개의 한국어 번역 후보 리스트를 받아 총점(total_score) 내림차순으로 정렬하여 반환합니다.
-        리스트의 첫 번째 원소(`results[0]`)가 최종 채택된 최적의 더빙 대사입니다.
-        """
+        """K개의 한국어 후보 문장을 다목적 점수로 평가하여 총점 내림차순 리스트를 반환합니다."""
         if not candidates_ko:
             return []
 
         if target_syllables is None or target_syllables <= 0:
             target_syllables = max(4, int(round(allowed_duration_sec * self.korean_sps)))
 
-        # 영어 원문에서 호흡점(쉼표 등) 비율이 명시되지 않은 경우 텍스트 문장부호에서 자동 추정
         if source_pause_ratio is None:
             source_pause_ratio = self._estimate_text_pause_ratio(source_en)
 
         v_en = extract_english_vowels(source_en)
         glossary = glossary or {}
 
-        # 후보군 전체에서 공통 핵심 어절(Content Morphemes) 추출 (Self-Consensus Semantic Scoring용)
         consensus_tokens = self._build_consensus_vocabulary(candidates_ko)
 
         scored_list: List[CandidateScore] = []
@@ -99,7 +82,6 @@ class ZeroVRAMPSReranker:
             syl_count = count_korean_dubbing_syllables(ko_clean)
             v_ko = extract_korean_vowels(ko_clean)
 
-            # 1. 등시성(Isochrony) 및 내부 호흡점(Sub-pause) 일치도 점수 (S_iso)
             s_iso, ko_pause_ratio = self._score_isochrony_and_pause(
                 ko_text=ko_clean,
                 syl_count=syl_count,
@@ -107,10 +89,8 @@ class ZeroVRAMPSReranker:
                 src_pause_ratio=source_pause_ratio,
             )
 
-            # 2. 영-한 모음 2D 조음 공간 DTW 입모양 동기화 점수 (S_ps)
             s_ps, _, _ = compute_vowel_dtw_similarity(v_en, v_ko)
 
-            # 3. 전문용어(Glossary), 숫자 데이터 보존 및 의미 합의도 점수 (S_sem)
             s_sem, matched_terms = self._score_semantic_preservation(
                 source_en=source_en,
                 ko_text=ko_clean,
@@ -150,11 +130,8 @@ class ZeroVRAMPSReranker:
         target_syllables: int,
         src_pause_ratio: Optional[float],
     ) -> tuple[float, Optional[float]]:
-        """
-        전체 발화 음절 수 오차율과 문장 내부 쉼표(,) 호흡 위치 일치도를 결합해 S_iso를 계산합니다.
-        """
+        """목표 음절 수 오차율과 문장 내 쉼표 호흡 위치 비율 일치도를 결합해 등시성 점수(S_iso)를 산출합니다."""
         rel_error = abs(syl_count - target_syllables) / float(max(1, target_syllables))
-        # 목표 음절 수에서 벗어날수록 감점 (특히 길이가 초과될 때 더 강한 페널티 부여)
         if syl_count > target_syllables * 1.15:
             length_score = max(0.0, 1.0 - 1.35 * rel_error)
         else:
@@ -165,7 +142,6 @@ class ZeroVRAMPSReranker:
             pause_score = max(0.0, 1.0 - abs(src_pause_ratio - ko_pause_ratio))
             s_iso = 0.75 * length_score + 0.25 * pause_score
         elif src_pause_ratio is not None and ko_pause_ratio is None:
-            # 원문에는 뚜렷한 호흡(쉼표)이 있는데 번역 후보에 호흡점이 없으면 소폭 감점
             s_iso = 0.85 * length_score
         else:
             s_iso = length_score
@@ -174,8 +150,8 @@ class ZeroVRAMPSReranker:
 
     @staticmethod
     def _estimate_text_pause_ratio(text: str, is_korean: bool = False) -> Optional[float]:
-        """문장 내 쉼표(`,`, `;`, `—`)가 위치한 상대적 발화 지점 비율(0.0 ~ 1.0)을 반환합니다."""
-        match = re.search(r"[,;—\-]", text)
+        """복합어 하이픈을 제외한 실제 문장 내 호흡 부호(쉼표, 세미콜론, 대시)의 상대적 발화 위치 비율을 추정합니다."""
+        match = re.search(r"[,;—]|\s-\s", text)
         if not match:
             return None
         prefix = text[: match.start()].strip()
@@ -192,16 +168,13 @@ class ZeroVRAMPSReranker:
 
     @staticmethod
     def _build_consensus_vocabulary(candidates_ko: List[str]) -> Dict[str, float]:
-        """
-        MBR(Minimum Bayes Risk) 디코딩 원리를 응용하여, K개의 후보 번역문들이 공통으로 포함하는
-        2글자 이상 한국어 핵심 어간(명사/동사 어근)의 등장 빈도 가중치를 추출합니다.
-        """
+        """후보군 전체에서 공통으로 등장하는 2음절 핵심 어간의 상대 빈도 사전(MBR 합의도용)을 구축합니다."""
         freq: Dict[str, int] = {}
         n_cands = max(1, len(candidates_ko))
         for cand in candidates_ko:
             words = set(re.findall(r"[가-힣A-Za-z0-9]{2,}", cand))
             for w in words:
-                stem = w[:2]  # 한국어 조사/어미 변화를 흡수하기 위해 앞 2음절 어간 추출
+                stem = w[:2]
                 freq[stem] = freq.get(stem, 0) + 1
         return {k: v / float(n_cands) for k, v in freq.items()}
 
@@ -212,15 +185,15 @@ class ZeroVRAMPSReranker:
         glossary: Dict[str, str],
         consensus_tokens: Dict[str, float],
     ) -> tuple[float, List[str]]:
-        """
-        [Zero-VRAM PS-Comet 경량 의미 스코어러]
-        1) 영어 원문에 등장한 전문용어(Glossary)가 한국어 후보에 정확히 반영되었는지 검사
-        2) 영어 원문의 아라비아 숫자가 누락 없이 보존되었는지 검사
-        3) 다중 후보 간 핵심 어간 합의도(MBR Consensus Score) 및 구어체 어미 자연스러움 평가
-        """
+        """단어 경계 기반 전문용어·숫자 보존율, 후보 간 어간 합의도, 구어체 종결어미 점수를 합산해 의미 점수(S_sem)를 계산합니다."""
         src_lower = source_en.lower()
         required_terms = [
-            ko_term for en_term, ko_term in glossary.items() if en_term.lower() in src_lower
+            ko_term
+            for en_term, ko_term in glossary.items()
+            if re.search(
+                rf"(?<![a-z0-9]){re.escape(en_term.lower())}(?![a-z0-9])",
+                src_lower,
+            )
         ]
         matched_terms = [t for t in required_terms if t in ko_text]
         if required_terms:
@@ -228,7 +201,6 @@ class ZeroVRAMPSReranker:
         else:
             glossary_score = 1.0
 
-        # 숫자 보존율 검사
         src_numbers = re.findall(r"\d+(?:\.\d+)?", source_en)
         if src_numbers:
             matched_nums = sum(1 for num in src_numbers if num in ko_text)
@@ -236,7 +208,6 @@ class ZeroVRAMPSReranker:
         else:
             number_score = 1.0
 
-        # 후보 간 핵심 의미 어간 합의도 (MBR Consensus)
         cand_stems = {w[:2] for w in re.findall(r"[가-힣A-Za-z0-9]{2,}", ko_text)}
         if cand_stems and consensus_tokens:
             mbr_score = sum(consensus_tokens.get(st, 0.0) for st in cand_stems) / float(
@@ -246,7 +217,6 @@ class ZeroVRAMPSReranker:
         else:
             mbr_score = 0.8
 
-        # 한국어 강의 구어체 종결어미 보너스 (딱딱한 문어체 '~하였다', '~이다' 감점)
         if ko_text.endswith(("니다.", "니다!", "해요.", "볼게요.", "보죠.", "까요?", "세요.")):
             style_score = 1.0
         elif ko_text.endswith(("다.", "음.", "됨.")):

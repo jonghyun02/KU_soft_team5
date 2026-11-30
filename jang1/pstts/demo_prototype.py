@@ -1,16 +1,8 @@
-"""
-PS-TTS & Zero-VRAM PS-Comet Reranker 프로토타입 실행 및 검증 데모 스크립트.
-
-실행 방법:
-    python -m pstts.demo_prototype
-"""
-
 from __future__ import annotations
 
 import sys
 from pathlib import Path
 
-# 프로젝트 루트를 sys.path에 추가
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
@@ -24,12 +16,12 @@ from pstts.ps_comet_reranker import ZeroVRAMPSReranker
 
 
 def run_demo() -> None:
+    """샘플 영어 강의 문장과 한국어 후보군에 대해 PS-TTS 모음 DTW 및 리랭커를 실행하고 결과를 검증합니다."""
     print("=" * 88)
     print(" 🎙️ [PS-TTS Prototype Demo] Zero-VRAM Phonetic Synchronization & Multi-Candidate Reranker")
     print("    Reference: Hong, Song et al. (GIST & AunionAI), arXiv:2604.09111v4")
     print("=" * 88)
 
-    # 테스트 시나리오: 영어 딥러닝 강의 세그먼트 (허용 발화 시간: 4.5초 -> 목표 한국어 음절 수: 22음절, 38% 지점에 쉼표 호흡)
     source_en = "In this lecture, we will explore how self-attention works inside a transformer."
     allowed_sec = 4.50
     glossary = {
@@ -37,15 +29,10 @@ def run_demo() -> None:
         "transformer": "트랜스포머",
     }
 
-    # LLM(Qwen2.5-3B)이 생성했다고 가정한 4가지 한국어 번역 후보군
     candidates_ko = [
-        # 후보 1: 너무 길고 딱딱한 직역 문어체 (37음절 -> 발화 시간 초과, 종결어미 부자연스러움)
         "이번 강의에서, 우리는 어떻게 셀프 어텐션이 트랜스포머 내부에서 작동하는지 자세하게 탐구하였다.",
-        # 후보 2: 전문용어(셀프 어텐션)를 누락하고 너무 짧게 줄인 번역 (13음절 -> 의미 손실 및 길이 부족)
         "오늘은 트랜스포머 내부를 함께 보겠습니다.",
-        # 후보 3: 목표 음절(22음절)과 비슷하지만 쉼표 호흡이 없고 폐모음(ㅡ/ㅣ) 비중이 높은 문장
         "트랜스포머 속 셀프 어텐션 원리를 지금부터 살펴보겠습니다.",
-        # 후보 4: 목표 음절(22~23음절), 35% 지점 쉼표 호흡, 전문용어 100% 보존, 원문 모음 개구도 흐름과 가장 유사한 구어체
         "이번 강의에선, 트랜스포머의 셀프 어텐션 원리를 알아볼게요.",
     ]
 
@@ -83,11 +70,12 @@ def run_demo() -> None:
     aligned_pairs = [f"{v_en[i].symbol}↔{v_ko_best[j].symbol}" for i, j in path[:12]]
 
     print(f"\n✅ [최종 채택된 더빙 대사 (Cand #{best.candidate_id})]: \"{best.korean_text}\"")
-    print(f"   • 발화 음절 수: {best.syllable_count}음절 (목표 {best.target_syllables}음절과 정확히 일치 -> Ping-Pong 재번역 불필요!)")
+    diff_syl = best.syllable_count - best.target_syllables
+    diff_desc = "정확히 일치" if diff_syl == 0 else f"편차 {diff_syl:+d}음절, 허용 범위 이내"
+    print(f"   • 발화 음절 수: {best.syllable_count}음절 (목표 {best.target_syllables}음절 대비 {diff_desc} -> Ping-Pong 재번역 불필요!)")
     print(f"   • 영↔한 모음 DTW 입모양 정렬 샘플(앞 12모음): {' | '.join(aligned_pairs)} ...")
     print("=" * 88)
 
-    # 단위 검증 (Assertions)
     assert best.candidate_id == 4, f"기대했던 최적 후보(Cand #4)가 1위가 아닙니다: Cand #{best.candidate_id}"
     assert 0.0 <= best.s_ps <= 1.0
     assert 0.0 <= best.total_score <= 1.0

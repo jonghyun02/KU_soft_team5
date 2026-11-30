@@ -1,7 +1,3 @@
-"""
-Stage 0: 미디어 입출력 및 무손실 비디오/오디오 스트림 처리기 (FFmpeg 기반, VRAM 0MB).
-"""
-
 from __future__ import annotations
 
 import logging
@@ -15,9 +11,10 @@ logger = logging.getLogger(__name__)
 
 
 class MediaProcessor:
-    """FFmpeg를 활용해 원본 영상에서 오디오와 무음 비디오를 분리하고 최종 더빙 영상을 패키징합니다."""
 
+    """FFmpeg를 이용해 원본 영상의 오디오/무음 비디오 분리(Demux)와 최종 더빙 영상 병합(Mux)을 수행합니다."""
     def __init__(self, config: Dict[str, Any], work_dir: Path) -> None:
+        """고음질 샘플레이트, 비디오 코덱, 출력 오디오 비트레이트 설정을 초기화합니다."""
         self.cfg = config.get("stage0_media", {})
         self.sr_high = int(self.cfg.get("sample_rate_high", 44100))
         self.video_codec = self.cfg.get("video_codec", "copy")
@@ -25,7 +22,7 @@ class MediaProcessor:
         self.work_dir = work_dir
 
     def demux_input_video(self, manifest: DubbingManifest) -> DubbingManifest:
-        """원본 영상에서 44.1kHz Stereo WAV와 무음 비디오 스트림을 추출합니다."""
+        """입력 영상에서 44.1kHz 스테레오 WAV 오디오와 무손실 무음 비디오 스트림을 분리 추출합니다."""
         src_video = Path(manifest.source_video)
         if not src_video.exists():
             raise FileNotFoundError(f"입력 영상을 찾을 수 없습니다: {src_video}")
@@ -59,7 +56,7 @@ class MediaProcessor:
         return manifest
 
     def mux_final_video(self, manifest: DubbingManifest, output_video_path: Path) -> DubbingManifest:
-        """무음 비디오 스트림과 Stage 5에서 마스터링된 더빙 오디오를 하나로 병합합니다."""
+        """무음 비디오 스트림과 마스터링된 더빙 오디오를 결합하여 최종 MP4 파일을 생성합니다."""
         output_video_path.parent.mkdir(parents=True, exist_ok=True)
 
         cmd_mux = [
