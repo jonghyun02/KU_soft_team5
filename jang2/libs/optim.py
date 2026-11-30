@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import math
+import os
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -61,8 +62,15 @@ def resolve_optim_type(
     device: torch.device,
     tag: str = "Train",
 ) -> str:
-    """CLI 옵티마이저 인자와 디바이스 가용성을 조합하여 최종 옵티마이저 종류를 결정합니다."""
-    resolved = "paged_adamw8bit" if (use_8bit_adam and optim_arg == "adamw") else optim_arg
+    """CLI 옵티마이저 인자, OS 드라이버 특성(Windows WDDM vs Linux) 및 디바이스 가용성을 조합해 최적 종류를 결정합니다."""
+    default_8bit = "adamw8bit" if os.name == "nt" else "paged_adamw8bit"
+    resolved = default_8bit if (use_8bit_adam and optim_arg == "adamw") else optim_arg
+    if resolved == "paged_adamw8bit" and os.name == "nt":
+        print(
+            f"[{tag}] Windows WDDM 드라이버의 Unified Memory 해제 지연 방지를 위해 "
+            "PagedAdamW8bit 대신 동일 VRAM 절감률의 AdamW8bit를 사용합니다."
+        )
+        resolved = "adamw8bit"
     if resolved in ("adamw8bit", "paged_adamw8bit") and device.type != "cuda":
         print(
             f"[{tag}] WARNING: 8-bit AdamW({resolved})는 CUDA 전용이므로 CPU에서는 표준 AdamW로 대체합니다."
