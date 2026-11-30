@@ -1,4 +1,4 @@
-"""EDarch Stage 1 문장 단위 지도학습(SFT) 실행 진입점 스크립트."""
+"""EDarch Stage 1 지도학습(SFT) 실행 진입점 스크립트."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from libs.env import ensure_venv_and_reexec
 
 
 def main() -> None:
-    """CLI 인자를 파싱하고 가상환경을 준비한 뒤 Stage 1 지도학습 루프를 실행합니다."""
+    """CLI 인자를 파싱하고 가상환경을 확인한 뒤 Stage 1 지도학습 루프를 실행합니다."""
     parser = build_train_parser()
     args = parser.parse_args()
     ensure_venv_and_reexec(

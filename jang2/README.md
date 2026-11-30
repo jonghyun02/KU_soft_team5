@@ -4,19 +4,20 @@
 
 **Hibiki-Zero** 패러다임을 적용하여 단어 단위 영-한 수동 정렬 데이터 없이도 다음 전체 파이프라인을 수행합니다:
 1. **한국어 SentencePiece 토크나이저 구축 & Inner Monologue 정밀 정렬 전처리** (`verify.py` + `preprocess_datasets.py`)
-2. **Stage 1: 문장 단위 인과 정렬 지도학습 (SFT)** (`train.py`)
-3. **Stage 2: GRPO(Group Relative Policy Optimization) 저지연 동시통역 강화학습** (`train_grpo.py`)
+2. **Stage 1: 동적 PAD 밸런싱 & 5,000개 비복원 샘플링 문장 단위 지도학습 (SFT)** (`train.py` / `sampling_train.py`)
+3. **Stage 2: 반복 도배 억제형 GRPO(Group Relative Policy Optimization) 저지연 동시통역 강화학습** (`train_grpo.py` / `sampling_train.py`)
 4. **80ms(12.5Hz) 프레임 단위 실시간 스트리밍 추론** (`run.py`)
 
 ---
 
-## 1. 프로젝트 디렉터리 및 모듈 구조 (총 22개 파이썬 모듈)
+## 1. 프로젝트 디렉터리 및 모듈 구조 (총 23개 파이썬 모듈)
 
 ```text
 jang2/
 ├── preprocess_datasets.py          # [실행 전용] AI-Hub 71693 & 71379 Training/Validation 분할 일괄 전처리 진입점
 ├── train.py                        # [실행 전용] Stage 1 문장 단위 지도학습(SFT) 진입점
 ├── train_grpo.py                   # [실행 전용] Stage 2 GRPO 동시통역 강화학습 진입점
+├── sampling_train.py               # [실행 전용] T4(15GB)~96GB 범용 5000개 비복원 샘플링 Stage 1 + Stage 2 통합 학습 스크립트
 ├── run.py                          # [실행 전용] 실시간 스트리밍 음성·텍스트 추론 진입점
 ├── verify.py                       # [실행 전용] 토크나이저·코어 모델 자체 검증 및 단독 토크나이저 학습 진입점
 ├── requirements.txt                # 필수 의존성: PyTorch(>=2.7.0, CUDA 12.8 권장), torchaudio(<2.9.0), soundfile, sentencepiece
@@ -28,14 +29,14 @@ jang2/
     ├── tokenizer.py                # 한국어 SentencePiece(.model) 토크나이저 학습·로더 및 공통 텍스트/JSON 정규화기
     ├── layers.py                   # RMSNormFP32, RoPE, SwiGLU, StepIndexed 모듈, KV 캐시, 딜레이 연산, 화자 조건화
     ├── codec.py                    # 통합 WAV 로더/리샘플러, CausalConv, Split RVQ, MiniMimiCodec, ExternalMimiCodec
-    ├── model.py                    # EDarchModel (Temporal + Depformer, SFT 손실, GRPO 로그확률), 한국어 어휘 어댑테이션
-    ├── optim.py                    # 통합 AMP 컨텍스트, 임베딩 제외 AdamW 파라미터 그룹, Warmup-Cosine 스케줄러, Grad Clip 스텝
+    ├── model.py                    # EDarchModel (Temporal + Depformer, 동적 PAD 밸런싱 SFT 손실, GRPO 로그확률), 어휘 어댑테이션
+    ├── optim.py                    # 통합 AMP 컨텍스트, 8-bit/32-bit AdamW 빌더, 코사인 동적 스케줄러(WarmupCosinePlateauScheduler)
     ├── alignment.py                # Inner Monologue 정밀 정렬(Energy VAD / Whisper / 벡터화 CTC Viterbi) 및 WavLM 화자 유사도
     ├── preprocessing_common.py     # [공통 전처리 코어] 발화 구조체, 슬라이서, MMS/Edge TTS, 오버랩 Mimi 인코딩, 타임라인 조립기
     ├── dataset_parsing.py          # AI-Hub 71693·71379 Training/Validation 디렉터리 탐색 및 저메모리 병렬 JSON 파서
     ├── dataset_builder.py          # Training/Validation 저메모리 배치 분할 .pt 변환 및 전처리 빌더 (run_preprocess_datasets)
-    ├── training.py                 # PreprocessedPtDataset, CollatePad, 검증 평가 및 Stage 1 SFT 학습 루프(run_sft_training)
-    ├── grpo_rollout.py             # GRPOPromptDataset, 배치 병렬 스트리밍 롤아웃 생성기, Smoothed/Process BLEU + LAAL 보상 평가기
+    ├── training.py                 # 5000개 비복원 샘플러, 5개 제한 LRU/체크포인트 캐시, T4 배치 증강, 실시간 번역 프리뷰, Stage 1 루프
+    ├── grpo_rollout.py             # GRPOPromptDataset, 배치 병렬 스트리밍 롤아웃, 반복 억제 페널티 + Smoothed BLEU·LAAL 보상 평가기
     ├── grpo.py                     # GRPO Clipped Surrogate 정책 손실 + Schulman k3 KL 및 Stage 2 강화학습 루프(run_grpo_training)
     └── streaming.py                # EDarchStreamingGenerator, 실시간 스트리밍 추론(run_streaming_inference), 모델 무결성 검증
 ```
@@ -45,8 +46,9 @@ jang2/
 | 실행 파일 | 위임 대상 라이브러리 함수 | 핵심 역할 |
 | :--- | :--- | :--- |
 | [`preprocess_datasets.py`](./preprocess_datasets.py) | `libs.dataset_builder.run_preprocess_datasets` | AI-Hub 71693·71379 `Training`/`Validation`(또는 단일 디렉터리) 구조를 탐색해 저메모리로 `train`/`val` 분할 `.pt` 일괄 구축 |
-| [`train.py`](./train.py) | `libs.training.run_sft_training` | Stage 1 문장 단위 인과 정렬 지도학습(SFT), 검증(`--val-data-dir`) 및 `EDarch_ckpt.pt` 저장 |
-| [`train_grpo.py`](./train_grpo.py) | `libs.grpo.run_grpo_training` | Stage 2 GRPO 그룹 롤아웃 저지연 강화학습, 검증(`--val-data-dir`) 및 `EDarch_grpo_ckpt.pt` 저장 |
+| [`train.py`](./train.py) | `libs.training.run_sft_training` | Stage 1 문장 단위 지도학습(SFT), 5,000개 비복원 샘플링, 실시간 번역 프리뷰 및 최소 손실 가중치 저장 |
+| [`train_grpo.py`](./train_grpo.py) | `libs.grpo.run_grpo_training` | Stage 2 GRPO 그룹 롤아웃 저지연 강화학습, 반복 도배 억제 보상 및 `EDarch_grpo_ckpt.pt` 저장 |
+| [`sampling_train.py`](./sampling_train.py) | `sampling_train.main` (`libs.training` + `libs.grpo`) | `--src_loc`, `--cp_loc`, `--save_loc` 인자로 T4(15GB)~96GB VRAM에 자동 적응하여 5,000개 비복원 샘플링 SFT + 수렴 게이트 기반 GRPO를 통합 수행 |
 | [`run.py`](./run.py) | `libs.streaming.run_streaming_inference` | 학습된 체크포인트 기반 실시간 영어→한국어 음성 합성 및 번역문 출력 |
 | [`verify.py`](./verify.py) | `libs.tokenizer.run_tokenizer_self_test`, `libs.streaming.run_bottom_up_verification` | 한국어 SentencePiece 토크나이저 검증/학습(`tokenizer`, `train-tokenizer`) 및 코어 모델 검증(`model`, `all`) |
 
@@ -74,6 +76,7 @@ flowchart TD
         R_PREP["preprocess_datasets.py"]
         R_TRAIN["train.py"]
         R_GRPO["train_grpo.py"]
+        R_SAMP["sampling_train.py"]
         R_TRY["run.py"]
         R_VER["verify.py"]
     end
@@ -88,25 +91,26 @@ flowchart TD
         PREP_PARSE["libs/dataset_parsing.py (탐색 / 병렬 JSON 파서)"]
         PREP_COM["libs/preprocessing_common.py (슬라이서 / TTS / 조립기)"]
         ALIGN["libs/alignment.py (Energy / Whisper / CTC / WavLM)"]
-        PIPE_SFT["libs/training.py (Stage 1 SFT)"]
+        PIPE_SFT["libs/training.py (5000개 비복원 샘플러 / 5개 캐시 / T4 증강 / SFT)"]
         PIPE_GRPO["libs/grpo.py (Stage 2 GRPO 루프)"]
-        GRPO_ROLL["libs/grpo_rollout.py (롤아웃 / BLEU·LAAL 보상)"]
+        GRPO_ROLL["libs/grpo_rollout.py (롤아웃 / 반복 억제 BLEU·LAAL 보상)"]
         PIPE_STREAM["libs/streaming.py (EDarchStreamingGenerator / 추론)"]
-        OPTIM["libs/optim.py (AMP / AdamW / Warmup-Cosine)"]
+        OPTIM["libs/optim.py (AMP / AdamW / 코사인 동적 스케줄러)"]
     end
 
     subgraph CORE["코어 신경망·코덱·토크나이저 계층 (libs/)"]
-        MODEL["libs/model.py (EDarchModel / 한국어 어휘 어댑테이션)"]
+        MODEL["libs/model.py (EDarchModel / 동적 PAD 밸런싱 / 어휘 어댑테이션)"]
         CODEC["libs/codec.py (MiniMimiCodec / ExternalMimiCodec / WAV 로더)"]
         LAYERS["libs/layers.py (RoPE / KV캐시 / StepIndexed / 딜레이)"]
         CFG["libs/config.py (EDarchConfig)"]
         TOK["libs/tokenizer.py (SentencePiece)"]
     end
 
-    R_PREP & R_TRAIN & R_GRPO & R_TRY & R_VER --> CLI & ENV
+    R_PREP & R_TRAIN & R_GRPO & R_SAMP & R_TRY & R_VER --> CLI & ENV
     R_PREP --> PIPE_PREP
     R_TRAIN --> PIPE_SFT
     R_GRPO --> PIPE_GRPO
+    R_SAMP --> PIPE_SFT & PIPE_GRPO & GRPO_ROLL
     R_TRY --> PIPE_STREAM
     R_VER --> TOK & PIPE_STREAM
 
@@ -222,15 +226,15 @@ flowchart LR
 - **[`libs/tokenizer.py`](./libs/tokenizer.py)**: 한국어 NFC 정규화 및 UTF-8 Byte-Fallback을 지원하는 `sentencepiece` 모델 학습기(`train_korean_sentencepiece`), 로더(`load_korean_tokenizer`), AI-Hub 71693·71379 코퍼스 추출기를 제공합니다.
 - **[`libs/layers.py`](./libs/layers.py)**: `RMSNormFP32`, 시간축 `RotaryEmbedding`, `StepIndexedLinear`/`StepIndexedSwiGLU`, `LayerKVCache`, `StreamingTransformerStack`, `SpeakerSimilarityConditioner`, 시퀀스 딜레이 연산을 포함합니다.
 - **[`libs/codec.py`](./libs/codec.py)**: 부분 Seek를 지원하는 통합 오디오 로더(`load_mono_wav_24k`), 인과 합성곱 기반 내장 RVQ 코덱(`MiniMimiCodec`), HuggingFace `kyutai/mimi` 래퍼(`ExternalMimiCodec`)를 제공합니다.
-- **[`libs/model.py`](./libs/model.py)**: 계층형 트랜스포머 `EDarchModel`(`compute_loss`, 롤아웃 샘플링 정합형 `compute_token_log_probs`, 추론 전용 가중치 로더 `load_state_dict_for_inference`)과 한국어 어휘 교체 함수 `adapt_EDarch_for_korean_vocab()`을 포함합니다.
-- **[`libs/optim.py`](./libs/optim.py)**: AMP 자동 정밀도 결정(`resolve_amp_context`), 8-bit/32-bit `AdamW` 옵티마이저 빌더(`build_optimizer`), 선형 워밍업 + 코사인 감쇠 + 손실/보상 정체(Plateau) 감지 자동 학습률 감쇠 스케줄러(`WarmupCosinePlateauScheduler`, `build_warmup_cosine_scheduler`), Grad Clipping 스텝 헬퍼를 제공합니다.
+- **[`libs/model.py`](./libs/model.py)**: 계층형 트랜스포머 `EDarchModel`(동적 `PAD(3)` 빈도 정규화 및 `word_acc`·`speak_rate` 실시간 측정이 내장된 `compute_loss`, 롤아웃 샘플링 정합형 `compute_token_log_probs`, 추론 전용 가중치 로더 `load_state_dict_for_inference`)과 한국어 어휘 교체 함수 `adapt_EDarch_for_korean_vocab()`을 포함합니다.
+- **[`libs/optim.py`](./libs/optim.py)**: AMP 자동 정밀도 결정(`resolve_amp_context`), 8-bit/32-bit `AdamW` 옵티마이저 빌더(`build_optimizer`), 선형 워밍업 + 코사인 어닐링 + 손실/보상 정체(Plateau) 감지 자동 학습률 감쇠 스케줄러(`WarmupCosinePlateauScheduler`, `build_warmup_cosine_scheduler`), Grad Clipping 스텝 헬퍼를 제공합니다.
 - **[`libs/alignment.py`](./libs/alignment.py)**: 12.5Hz 프레임 RMS 에너지/적응형 VAD 정렬(`align_tokens_by_acoustic_energy`), Whisper 단어 타임스탬프 정렬, 한국어 Wav2Vec2 CTC Viterbi 강제 정렬(`_viterbi_ctc_forced_align`), WavLM 화자 유사도 계산기를 제공합니다.
 - **[`libs/preprocessing_common.py`](./libs/preprocessing_common.py)**: 발화 데이터클래스(`UtteranceSpan`, `BroadcastUtterance71379`), 고속 디렉터리 스캐너(`fast_scandir_files`), 한국어 연음 로마자 변환 및 MMS/Edge TTS 합성기, 인과 오버랩 Mimi 인코딩(`encode_mimi_timeline`), 멀티스트림 타임라인 조립기(`assemble_multistream_example`), 이진 분할 윈도우 트리 인덱서를 제공합니다.
 - **[`libs/dataset_parsing.py`](./libs/dataset_parsing.py)**: AI-Hub 71693(국제학술대회) 및 71379(방송콘텐츠) `Training`/`Validation` 폴더 구조를 자동 탐색(`discover_71693_splits`, `discover_71379_splits`)하고 저메모리 멀티스레드로 JSON 라벨 및 Sublabel 한국어 코퍼스를 파싱(`parse_71693_split`, `parse_71379_split`)합니다.
 - **[`libs/dataset_builder.py`](./libs/dataset_builder.py)**: 파싱된 발화 그룹을 초과 길이 자동 이진 분할(`_w0000_p0`/`_p1`)과 이어하기를 적용해 `.pt` 텐서로 변환(`process_71693_to_pt`, `process_71379_to_pt`)하고 데이터셋 로더 검증을 수행하는 통합 전처리 빌더(`run_preprocess_datasets`)입니다.
-- **[`libs/training.py`](./libs/training.py)**: 공통 `.pt` 검증 로더(`list_preprocessed_pt_files`, `load_and_validate_pt_item`), `PreprocessedPtDataset`, 동적 패딩 콜레이터(`CollatePad`), Stage 1 지도학습 루프(`run_sft_training`)를 제공합니다.
-- **[`libs/grpo_rollout.py`](./libs/grpo_rollout.py)**: Stage 2 프롬프트 데이터셋(`GRPOPromptDataset`), 배치 병렬 스트리밍 롤아웃(`rollout_group_trajectories`), Smoothed/Process BLEU 및 실시간 LAAL 지연시간 복합 보상 산출기(`evaluate_rollout_group_rewards`)를 제공합니다.
-- **[`libs/grpo.py`](./libs/grpo.py)**: Clipped Surrogate Policy Gradient + Schulman k3 KL 손실(`compute_grpo_loss`), 검증 롤아웃 평가 및 Stage 2 GRPO 강화학습 루프(`run_grpo_training`)를 제공합니다.
+- **[`libs/training.py`](./libs/training.py)**: 최대 5개 제한 인메모리 `.pt` LRU 캐시(`BoundedPtCache`), 최대 5개 에폭 체크포인트 롤링 캐시(`enforce_checkpoint_cache_limit`), 에폭당 5,000개 비복원 우선 추출 및 잔여 부족분 랜덤 샘플러(`select_non_overlapping_epoch_files`), 코랩 T4(15GB) 호환 마이크로 배치 자동 스케일러(`resolve_t4_compatible_batch_plan`), OOM 자동 분할 누적(`forward_backward_with_oom_split`) 및 온더플라이 배치 데이터 어그멘테이션(`apply_batch_augmentation`), 에폭별 실시간 한국어 번역 콘솔 프리뷰(`run_live_translation_preview`), 기존 최소 손실 보존 가드(`read_existing_checkpoint_loss`), 에폭 및 배치 단위 중단 지점 즉시 재개를 포함한 Stage 1 지도학습 루프(`run_sft_training`)를 제공합니다.
+- **[`libs/grpo_rollout.py`](./libs/grpo_rollout.py)**: Stage 2 프롬프트 데이터셋(`GRPOPromptDataset`), 배치 병렬 스트리밍 롤아웃(`rollout_group_trajectories`), 고빈도 단어 무한 도배 억제 페널티(`compute_repetition_penalty`)가 결합된 양방향 길이 제어 Smoothed BLEU 및 실시간 LAAL 지연시간 복합 보상 산출기(`evaluate_rollout_group_rewards`)를 제공합니다.
+- **[`libs/grpo.py`](./libs/grpo.py)**: Clipped Surrogate Policy Gradient + Schulman k3 KL 손실(`compute_grpo_loss`), 검증 롤아웃 평가 및 실시간 한국어 번역 프리뷰가 포함된 Stage 2 GRPO 강화학습 루프(`run_grpo_training`)를 제공합니다.
 - **[`libs/streaming.py`](./libs/streaming.py)**: 음향 딜레이 역정렬 링 버퍼를 내장한 `EDarchStreamingGenerator`, WAV 입출력 추론 파이프라인(`run_streaming_inference`), 모델 전 과정 무결성 검증(`run_bottom_up_verification`)을 제공합니다.
 
 ---
@@ -258,32 +262,47 @@ python preprocess_datasets.py --dir-71379 ./raw/71379 --only-71379 --output-dir 
     --align-mode ctc --ctc-align-model kresnik/wav2vec2-large-xlsr-korean
 ```
 
-### 6.3 Stage 1: 문장 단위 지도학습 (`train.py`)
+### 6.3 T4(15GB)~96GB 범용 5,000개 비복원 샘플링 통합 학습 (`sampling_train.py`)
+코랩 T4(15GB)부터 A100/H100(80~96GB)까지 GPU VRAM 용량을 자동 감지해 마이크로 배치·누적 스텝·배치 어그멘테이션을 최적화하며, 에폭당 5,000개 파일을 비복원 우선 추출(마지막 부족 구간만 랜덤 샘플링)하여 학습합니다.
+- **최대 5개 캐싱 제한**: 인메모리 `.pt` 텐서 LRU 캐시와 `--cp_loc` 내 에폭별 체크포인트 파일을 모두 최대 5개까지만 유지합니다.
+- **기존 최소 Loss 보존**: `--save_loc`에 이미 저장된 가중치의 Loss가 현재 에폭 Loss보다 작으면 기존 가중치를 덮어쓰지 않고 유지합니다.
+- **중단 지점 즉시 재개**: 학습 도중 중단되어도 동일 명령어로 다시 실행하면 완료된 에폭 및 현재 에폭 내 진행된 배치까지 건너뛰고 즉시 이어서 학습합니다.
+- **실시간 한국어 번역 프리뷰**: 매 에폭 종료 시 실제 검증 샘플의 영어 음성을 스트리밍 추론해 디코딩된 한국어 번역 결과를 콘솔에 출력합니다.
+
+```bash
+python sampling_train.py --no-venv \
+    --src_loc "/content/drive/MyDrive/preprocessed_edarch" \
+    --cp_loc "/content/drive/MyDrive/edarch_checkpoints/epochs" \
+    --save_loc "/content/drive/MyDrive/edarch_checkpoints/EDarch_ckpt.pt"
+```
+
+### 6.4 Stage 1 단독 문장 단위 지도학습 (`train.py`)
 ```powershell
 python train.py --preset 1b --grad-checkpointing --batch-size 1 --epochs 2 --steps-per-epoch 5
 
 python train.py --preset 1b --ko-vocab-size 32000 --data-dir E:\preprocessed_edarch\train `
-    --val-data-dir E:\preprocessed_edarch\val --grad-checkpointing --batch-size 2 --grad-accum-steps 8 --epochs 10
+    --val-data-dir E:\preprocessed_edarch\val --sample-size 5000 --pad-text-weight 0.10 `
+    --grad-checkpointing --batch-size 2 --grad-accum-steps 16 --epochs 10
 ```
 
-### 6.4 Stage 2: GRPO 저지연 동시통역 강화학습 (`train_grpo.py`)
+### 6.5 Stage 2 단독 GRPO 저지연 동시통역 강화학습 (`train_grpo.py`)
 ```powershell
 python train_grpo.py --preset 1b --grad-checkpointing --group-size 4 --steps-per-epoch 3
 
 python train_grpo.py --init-from ./EDarch_ckpt.pt --data-dir E:\preprocessed_edarch\train `
     --val-data-dir E:\preprocessed_edarch\val --tokenizer ./ko_spm.model `
-    --grad-checkpointing --group-size 4 --kl-coef 0.02 `
+    --grad-checkpointing --group-size 4 --kl-coef 0.04 `
     --reward-bleu-weight 1.0 --reward-latency-weight 0.15 `
     --lr 1e-5 --epochs 2 --save-path ./EDarch_grpo_ckpt.pt
 ```
 
-### 6.5 실시간 스트리밍 추론 (`run.py`)
+### 6.6 실시간 스트리밍 추론 (`run.py`)
 ```powershell
-python run.py --checkpoint ./EDarch_grpo_ckpt.pt --mimi-model kyutai/mimi --tokenizer ./ko_spm.model `
+python run.py --checkpoint ./EDarch_ckpt_best.pt --mimi-model kyutai/mimi --tokenizer ./ko_spm.model `
     --input-wav ./sample_en.wav --output-wav ./outputs/EDarch_out.wav --cfg-coef 1.0
 ```
 
-### 6.6 실시간 스트리밍 추론 상세 흐름도 (`run_streaming_inference` & `EDarchStreamingGenerator`)
+### 6.7 실시간 스트리밍 추론 상세 흐름도 (`run_streaming_inference` & `EDarchStreamingGenerator`)
 
 ```mermaid
 flowchart TD

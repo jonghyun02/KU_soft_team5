@@ -1,4 +1,4 @@
-"""Stage 2 GRPO 프롬프트 데이터셋, 배치 병렬 스트리밍 롤아웃 및 BLEU·LAAL 복합 보상 평가 모듈."""
+"""Stage 2 GRPO 프롬프트 데이터셋, 배치 병렬 롤아웃 및 반복 도배 억제형 BLEU·LAAL 보상 평가 모듈."""
 
 from __future__ import annotations
 
@@ -92,22 +92,29 @@ class GRPOPromptDataset:
 
     def __init__(
         self,
-        data_dir: Path,
+        data_dir: Optional[Path],
         crop_src_frames: int,
         cfg: EDarchConfig,
         default_sim_bin: Optional[int] = None,
+        file_list: Optional[Sequence[Path]] = None,
     ):
         """프롬프트 `.pt` 파일 목록을 수집하고 첫 번째 프롬프트의 유효성을 검증합니다."""
         if crop_src_frames < 1:
             raise ValueError(f"crop_src_frames({crop_src_frames})는 1 이상이어야 합니다.")
-        self.files = list_preprocessed_pt_files(data_dir)
+        if file_list is not None:
+            self.files = list(file_list)
+        elif data_dir is not None:
+            self.files = list_preprocessed_pt_files(data_dir)
+        else:
+            raise ValueError("data_dir 또는 file_list 중 하나는 반드시 제공되어야 합니다.")
         self.crop_src_frames = crop_src_frames
         self.cfg = cfg
         self.default_sim_bin = (
             cfg.num_speaker_sim_bins - 1 if default_sim_bin is None else int(default_sim_bin)
         )
 
-        _ = self[0]
+        if self.files:
+            _ = self[0]
 
     def __len__(self) -> int:
         """전체 프롬프트 개수를 반환합니다."""
@@ -175,7 +182,7 @@ def compute_smoothed_bleu(
     ref_seq: Sequence[int | str],
     max_order: int = 4,
 ) -> float:
-    """외부 패키지 없이 토큰 또는 문자 시퀀스에 대한 스무딩 BLEU 점수(`0.0 ~ 1.0`)를 계산합니다."""
+    """외부 패키지 없이 토큰 또는 문자 시퀀스에 대한 양방향 길이 제어 스무딩 BLEU(`0.0 ~ 1.0`)를 계산합니다."""
     pred_len = len(pred_seq)
     ref_len = len(ref_seq)
     if pred_len == 0 or ref_len == 0:
@@ -201,8 +208,37 @@ def compute_smoothed_bleu(
             prec = float(overlap) / float(total)
         log_prec_sum += math.log(prec) / float(eff_order)
 
-    bp = 1.0 if pred_len >= ref_len else math.exp(1.0 - float(ref_len) / float(pred_len))
+    if pred_len < ref_len:
+        bp = math.exp(1.0 - float(ref_len) / float(pred_len))
+    elif pred_len > int(ref_len * 1.6) + 4:
+        bp = math.exp(1.0 - float(pred_len) / float(max(1, int(ref_len * 1.6))))
+    else:
+        bp = 1.0
     return float(max(0.0, min(1.0, bp * math.exp(log_prec_sum))))
+
+
+def compute_repetition_penalty(
+    pred_toks: Sequence[int],
+    ref_toks: Sequence[int],
+) -> float:
+    """고빈도 단어 무한 반복(Mode Collapse)을 차단하기 위해 연속 중복 및 고유 토큰 다양성 페널티를 계산합니다."""
+    n = len(pred_toks)
+    if n <= 2:
+        return 0.0
+
+    consecutive_repeats = sum(1 for i in range(1, n) if pred_toks[i] == pred_toks[i - 1])
+    consec_ratio = float(consecutive_repeats) / float(n - 1)
+
+    counts = Counter(pred_toks)
+    top_tok, top_cnt = counts.most_common(1)[0]
+    ref_top_cnt = Counter(ref_toks).get(top_tok, 0)
+    excess_dominant = max(0, top_cnt - max(3, ref_top_cnt + 2))
+    dominant_ratio = float(excess_dominant) / float(n)
+
+    unique_ratio = float(len(counts)) / float(n)
+    low_diversity_pen = max(0.0, 0.35 - unique_ratio) * 1.2 if n >= 6 else 0.0
+
+    return float(0.8 * consec_ratio + 0.9 * dominant_ratio + low_diversity_pen)
 
 
 def compute_laal_latency_sec(
@@ -389,7 +425,7 @@ def evaluate_rollout_group_rewards(
     sp_decode_fn: Optional[Callable[[List[int]], str]] = None,
     custom_reward_fn: Optional[Callable[[GRPOPromptSample, RolloutBatch, int], float]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
-    """번역 정확도(BLEU), 동시통역 지연시간(LAAL), 조기 추측 억제 페널티를 결합하여 그룹 정규화 우위를 산출합니다."""
+    """번역 정확도(BLEU), 지연시간(LAAL), 조기 추측 억제 및 반복 도배 억제 페널티를 결합하여 우위를 산출합니다."""
     group_size = len(rollout.pred_token_lists)
     src_onset = prompt.src_start_frames[0] if prompt.src_start_frames else 0
     src_end = (
@@ -457,7 +493,7 @@ def evaluate_rollout_group_rewards(
             horizon_frames=rollout_horizon,
         )
 
-        anti_cheat_penalty = 0.0
+        anti_cheat_penalty = compute_repetition_penalty(pred_toks, prompt.ref_tokens)
         min_allowed_frame = src_onset + max(0, min_wait_frames)
         for f_pos in pred_frames:
             if f_pos < min_allowed_frame:
@@ -466,9 +502,9 @@ def evaluate_rollout_group_rewards(
                 )
 
         if len(prompt.ref_tokens) > 0 and len(pred_toks) == 0:
-            anti_cheat_penalty += 0.50
+            anti_cheat_penalty += 0.60
         if not rollout.eos_reached[g]:
-            anti_cheat_penalty += 0.10
+            anti_cheat_penalty += 0.25
 
         sem_audio = rollout.rollout_codes[g, 1, :v_len]
         valid_sem = sem_audio[sem_audio >= 0]

@@ -1,14 +1,19 @@
 """
 Stage 2: Faster-Whisper INT8 정밀 STT, 완결 문장 병합기(Sentence Merger),
-그리고 화자별 최적 참조 음성 자동 선택기(AutoRefSelector).
+그리고 화자별 멀티 레퍼런스 & 무손실 원본(raw_44k.wav) 우선 참조 음성 자동 선택기(AutoRefSelector v2.1).
 - Faster-Whisper (large-v3-turbo, compute_type="int8_float16") -> Peak VRAM ~2.35GB -> 완료 후 즉시 언로드
+- [v2.1 음색 개선]:
+  1) Demucs를 거친 보컬(vocals.wav)은 고주파 배음과 성대 마찰음이 살짝 깎이므로,
+     BGM 간섭이 거의 없는 구간(SIR >= 22dB)은 무손실 원본 오디오(raw_44k.wav)에서 직접 참조 음성을 추출합니다.
+  2) 단일 참조 음성(1개) 대신 화자별 상위 K개(기본 3개)의 클린 평서문 발화를 추출하여
+     Stage 4 GPT-SoVITS v2의 멀티 레퍼런스 화자 임베딩 평균화(Multi-Ref Speaker Embedding Averaging)를 지원합니다.
 """
 
 from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 
@@ -27,12 +32,12 @@ except ImportError:
 
 
 class TranscriberAndRefSelector:
-    """4GB VRAM에 맞춘 INT8 양자화 STT 전사 및 원화자 클린 참조 음성 추출 모듈."""
+    """4GB VRAM에 맞춘 INT8 양자화 STT 전사 및 원화자 멀티 클린 참조 음성 추출 모듈."""
 
     def __init__(self, config: Dict[str, Any], work_dir: Path) -> None:
         self.cfg = config.get("stage2_stt_and_ref", {})
         self.syllable_rates = (
-            config.get("stage3_translator", {}).get("syllable_rate_per_sec", {"ko": 5.0, "en": 2.8})
+            config.get("stage3_translator", {}).get("syllable_rate_per_sec", {"ko": 4.9, "en": 2.8})
         )
         self.work_dir = work_dir
 
@@ -48,7 +53,7 @@ class TranscriberAndRefSelector:
             raw_segments, target_lang=manifest.target_lang
         )
 
-        # 3. 화자별 최적 참조 음성(4~9초, 최고 SNR) 자동 선택 및 WAV 저장 (CPU)
+        # 3. [v2.1] 화자별 Top-K 멀티 레퍼런스(4~9초, 무손실 raw_44k 우선, 최고 SNR) 자동 선택 및 WAV 저장 (CPU)
         self._select_best_reference_audio(manifest, vocals_path)
 
         manifest.current_stage = "STAGE2_COMPLETED"
@@ -70,8 +75,19 @@ class TranscriberAndRefSelector:
         model = WhisperModel(model_size, device=device, compute_type=compute_type)
         VRAMGuard.log_vram("Faster-Whisper Loaded")
 
+        import librosa
+
+        audio_np, orig_sr = sf.read(str(vocals_path), dtype="float32")
+        if audio_np.ndim > 1:
+            audio_np = np.mean(audio_np, axis=1)
+        audio_16k = (
+            librosa.resample(audio_np, orig_sr=orig_sr, target_sr=16000)
+            if orig_sr != 16000
+            else audio_np
+        )
+
         segments_gen, info = model.transcribe(
-            str(vocals_path),
+            audio_16k,
             language=source_lang,
             beam_size=beam_size,
             word_timestamps=True,
@@ -89,7 +105,6 @@ class TranscriberAndRefSelector:
                 }
             )
 
-        # 전사 완료 즉시 모델 언로드하여 VRAM 0GB 복원
         VRAMGuard.unload_model(model, tag="Faster-Whisper Unload")
         return raw_list
 
@@ -106,7 +121,7 @@ class TranscriberAndRefSelector:
         max_dur = float(merger_cfg.get("max_segment_duration_sec", 12.0))
         buf_ratio = float(merger_cfg.get("trailing_buffer_ratio", 0.5))
         max_buf = float(merger_cfg.get("max_trailing_buffer_sec", 0.6))
-        rate = float(self.syllable_rates.get(target_lang, 5.0))
+        rate = float(self.syllable_rates.get(target_lang, 4.9))
 
         if not raw_segments:
             return []
@@ -158,8 +173,11 @@ class TranscriberAndRefSelector:
 
     def _select_best_reference_audio(self, manifest: DubbingManifest, vocals_path: Path) -> None:
         """
-        사람의 개입 없이 각 화자의 발화 구간 중 4~9초 길이 + 최고 SNR(신호 대 잡음비) 클립을
-        자동 추출하여 Zero-shot TTS의 참조 음성(ref_SPEAKER_XX.wav)으로 저장합니다.
+        [v2.1 AutoRefSelector 고도화]
+        1) BGM이 거의 없는 구간(SIR >= min_raw_sir_db)은 Demucs로 고음역대 배음이 깎이지 않은
+           무손실 원본(raw_44k.wav)에서 직접 클립을 추출하여 원화자의 성대 선명도를 100% 보존합니다.
+        2) 질문형/감탄사('?', '!')보다 평서문('.') 구간에 가산점을 부여하여 억양 왜곡을 방지합니다.
+        3) 상위 K개(기본 3개)의 클린 참조 음성을 모두 저장하여 멀티 레퍼런스 화자 임베딩 평균화를 지원합니다.
         """
         if sf is None or not vocals_path.exists():
             return
@@ -167,48 +185,104 @@ class TranscriberAndRefSelector:
         ref_cfg = self.cfg.get("auto_ref_selector", {})
         min_dur = float(ref_cfg.get("min_duration_sec", 4.0))
         max_dur = float(ref_cfg.get("max_duration_sec", 9.0))
+        top_k = max(1, int(ref_cfg.get("top_k_multi_refs", 3)))
+        prefer_raw = bool(ref_cfg.get("prefer_raw_unseparated_audio", True))
+        min_raw_sir_db = float(ref_cfg.get("min_raw_sir_db", 22.0))
 
-        audio, sr = sf.read(str(vocals_path), dtype="float32")
-        if audio.ndim > 1:
-            audio = np.mean(audio, axis=1)
+        vocals_audio, sr = sf.read(str(vocals_path), dtype="float32")
+        if vocals_audio.ndim > 1:
+            vocals_audio = np.mean(vocals_audio, axis=1)
+
+        raw_audio: np.ndarray | None = None
+        bgm_audio: np.ndarray | None = None
+        if prefer_raw and manifest.raw_audio_44k_path and Path(manifest.raw_audio_44k_path).exists():
+            raw_loaded, raw_sr = sf.read(str(manifest.raw_audio_44k_path), dtype="float32")
+            if raw_sr == sr:
+                raw_audio = np.mean(raw_loaded, axis=1) if raw_loaded.ndim > 1 else raw_loaded
+        if prefer_raw and manifest.bgm_audio_path and Path(manifest.bgm_audio_path).exists():
+            bgm_loaded, bgm_sr = sf.read(str(manifest.bgm_audio_path), dtype="float32")
+            if bgm_sr == sr:
+                bgm_audio = np.mean(bgm_loaded, axis=1) if bgm_loaded.ndim > 1 else bgm_loaded
 
         ref_dir = self.work_dir / "temp" / "s2_refs"
         ref_dir.mkdir(parents=True, exist_ok=True)
 
         for spk_id, profile in manifest.speakers.items():
-            best_score = -999.0
-            best_seg: DubbingSegment | None = None
-            best_clip: np.ndarray | None = None
-
+            scored_candidates: List[Tuple[float, float, bool, DubbingSegment, np.ndarray]] = []
             spk_segments = [s for s in manifest.segments if s.speaker_id == spk_id]
+
             for seg in spk_segments:
                 if not (min_dur <= seg.orig_duration_sec <= max_dur):
                     continue
                 s_idx = int(seg.start_sec * sr)
                 e_idx = int(seg.end_sec * sr)
-                clip = audio[s_idx:e_idx]
-                snr = estimate_snr_db(clip, sr=sr)
-                if snr > best_score:
-                    best_score = snr
-                    best_seg = seg
-                    best_clip = clip
+                v_clip = vocals_audio[s_idx:e_idx]
+                if len(v_clip) == 0:
+                    continue
 
-            # 만약 4~9초 사이에 딱 맞는 단일 세그먼트가 없으면 가장 긴 세그먼트를 폴백으로 선택
-            if best_seg is None and spk_segments:
+                snr = estimate_snr_db(v_clip, sr=sr)
+
+                # 클리핑(Clipping) 구간 감점 및 평서문(Declarative) 가산점 부여
+                peak_amp = float(np.max(np.abs(v_clip)))
+                clip_penalty = 10.0 if peak_amp >= 0.99 else 0.0
+                declarative_bonus = (
+                    2.5 if not seg.source_text.endswith(("?", "!")) else -1.5
+                )
+
+                # BGM 대비 보컬 에너지 비율(SIR)이 충분히 높으면 Demucs를 거치지 않은 무손실 원본(raw_audio) 사용
+                use_raw_for_seg = False
+                selected_clip = v_clip
+                if raw_audio is not None and bgm_audio is not None and e_idx <= len(raw_audio) and e_idx <= len(bgm_audio):
+                    b_clip = bgm_audio[s_idx:e_idx]
+                    v_rms = float(np.sqrt(np.mean(v_clip**2)) + 1e-8)
+                    b_rms = float(np.sqrt(np.mean(b_clip**2)) + 1e-8)
+                    sir_db = 20.0 * float(np.log10(v_rms / b_rms))
+                    if sir_db >= min_raw_sir_db:
+                        selected_clip = raw_audio[s_idx:e_idx]
+                        use_raw_for_seg = True
+
+                quality_score = snr + declarative_bonus - clip_penalty + (2.0 if use_raw_for_seg else 0.0)
+                scored_candidates.append((quality_score, snr, use_raw_for_seg, seg, selected_clip))
+
+            # 점수 내림차순 정렬 후 상위 K개(Multi-Reference) 채택
+            scored_candidates.sort(key=lambda x: x[0], reverse=True)
+            top_selected = scored_candidates[:top_k]
+
+            # 만약 4~9초 사이에 딱 맞는 세그먼트가 없으면 가장 긴 세그먼트를 폴백으로 선택
+            if not top_selected and spk_segments:
                 best_seg = max(spk_segments, key=lambda s: s.orig_duration_sec)
                 s_idx = int(best_seg.start_sec * sr)
-                e_idx = min(len(audio), int((best_seg.start_sec + max_dur) * sr))
-                best_clip = audio[s_idx:e_idx]
-                best_score = estimate_snr_db(best_clip, sr=sr)
+                e_idx = min(len(vocals_audio), int((best_seg.start_sec + max_dur) * sr))
+                best_clip = vocals_audio[s_idx:e_idx]
+                best_snr = estimate_snr_db(best_clip, sr=sr)
+                top_selected = [(best_snr, best_snr, False, best_seg, best_clip)]
 
-            if best_seg is not None and best_clip is not None:
-                ref_wav_path = ref_dir / f"ref_{spk_id}.wav"
-                sf.write(str(ref_wav_path), best_clip, sr)
-                profile.reference_audio_path = str(ref_wav_path)
-                profile.reference_text = best_seg.source_text
-                profile.reference_duration_sec = round(len(best_clip) / float(sr), 2)
-                profile.snr_db = best_score
+            if top_selected:
+                multi_paths: List[str] = []
+                multi_texts: List[str] = []
+
+                for rank_idx, (_, snr_val, is_raw, seg_obj, clip_np) in enumerate(top_selected):
+                    if rank_idx == 0:
+                        ref_wav_path = ref_dir / f"ref_{spk_id}.wav"
+                    else:
+                        ref_wav_path = ref_dir / f"ref_{spk_id}_top{rank_idx + 1}.wav"
+
+                    sf.write(str(ref_wav_path), clip_np, sr)
+                    multi_paths.append(str(ref_wav_path))
+                    multi_texts.append(seg_obj.source_text)
+
+                    if rank_idx == 0:
+                        profile.reference_audio_path = str(ref_wav_path)
+                        profile.reference_text = seg_obj.source_text
+                        profile.reference_duration_sec = round(len(clip_np) / float(sr), 2)
+                        profile.snr_db = round(snr_val, 2)
+                        profile.extracted_from_raw_audio = is_raw
+
+                profile.multi_reference_audio_paths = multi_paths
+                profile.multi_reference_texts = multi_texts
+
                 logger.info(
-                    f"[Stage 2 | AutoRefSelector] {spk_id} 최적 참조 음성 추출 완료: "
-                    f"{ref_wav_path.name} ({profile.reference_duration_sec}s, SNR={best_score}dB)"
+                    f"[Stage 2 | AutoRefSelector v2.1] {spk_id} 최적 멀티 참조 음성 {len(multi_paths)}개 추출 완료 "
+                    f"(대표: {Path(multi_paths[0]).name}, {profile.reference_duration_sec}s, "
+                    f"SNR={profile.snr_db}dB, 무손실원본추출={profile.extracted_from_raw_audio})"
                 )

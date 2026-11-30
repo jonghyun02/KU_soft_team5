@@ -1,18 +1,18 @@
 # ============================================================================
-# [EN -> KO 전용] 로컬 4GB VRAM 추론 환경 최적화 설정 (Max Peak VRAM <= 2.65 GB)
+# [EN -> KO 전용] 로컬 4GB VRAM 추론 환경 최적화 설정 (v2.1 — 번역 & 음색 고도화판)
 # 파이프라인 고정 방향: 영어(en) 강의/인터뷰 원본 영상 -> 한국어(ko) 원화자 음색 더빙
 # ============================================================================
 
 hardware_profile:
-  name: "local_4gb_vram_en2ko_inference"
+  name: "local_4gb_vram_en2ko_inference_v2_1"
   source_lang: "en"                  # 원본 음성 언어: 영어(English) 고정
   target_lang: "ko"                  # 더빙 목표 언어: 한국어(Korean) 고정
   max_vram_budget_mb: 3400           # 4096MB 중 OS 예약 제외 안전 상한선
   strict_sequential_unload: true     # 각 Stage 완료 즉시 모델 CPU 이동 + gc.collect + empty_cache
-  execution_mode: "batch_ping_pong"  # LLM과 TTS를 동시에 올리지 않고 배치 단위로 교차 스왑
+  execution_mode: "batch_ping_pong"  # LLM, TTS, RVC를 절대 동시에 올리지 않고 배치 단위로 교차 스왑
 
 stage0_media:
-  sample_rate_high: 44100            # Demucs 및 최종 믹싱용 고음질 샘플레이트
+  sample_rate_high: 44100            # Demucs 및 무손실 참조 음성 추출/최종 믹싱용 고음질 샘플레이트
   sample_rate_stt: 16000             # VAD / 영어 STT / Diarization 전용 샘플레이트
   video_codec: "copy"                # 무손실 비디오 스트림 복사 (VRAM/CPU 소모 0)
   audio_output_bitrate: "256k"
@@ -23,7 +23,7 @@ stage1_preprocess:
     model_name: "htdemucs"           # 단일 htdemucs 사용
     device: "cuda"
     fp16: true                       # 반정밀도로 VRAM 50% 절감
-    segment_sec: 8                   # 8초 청크 단위로 쪼개어 추론 (Peak VRAM ~1.45GB 고정)
+    segment_sec: 7.0                 # 7.0초 청크 분할 (Peak VRAM ~1.45GB 고정)
     shifts: 0
     overlap: 0.25
   vad:
@@ -42,42 +42,51 @@ stage1_preprocess:
 stage2_stt_and_ref:
   stt:
     engine: "faster_whisper"
-    model_size: "large-v3-turbo"     # 영어 강의 인식률이 최상위이면서 속도가 3배 빠른 모델
-    language: "en"                   # 영어(en) 고정으로 언어 탐지 오버헤드 제거 및 정확도 향상
+    model_size: "large-v3-turbo"     # 영어 강의 인식률 최상위 + 3배 빠른 속도
+    language: "en"
     device: "cuda"
     compute_type: "int8_float16"     # INT8 양자화로 Peak VRAM ~2.35GB 달성
     beam_size: 3
     word_timestamps: true
     vad_filter: true
   sentence_merger:
-    max_pause_gap_sec: 0.75          # 영어-한국어는 어순이 반대(SVO -> SOV)이므로 반드시 마침표/휴지 기준 완결 문장으로 병합 후 번역
+    max_pause_gap_sec: 0.75          # 영어-한국어 어순 차이(SVO -> SOV) 극복을 위해 완결 문장으로 병합
     max_segment_duration_sec: 12.0
     trailing_buffer_ratio: 0.5       # 뒤따르는 무음 구간의 50%를 한국어 발화 허용 시간(T_allow)에 편입
     max_trailing_buffer_sec: 0.6
   auto_ref_selector:
-    min_duration_sec: 4.0            # 영어 원화자의 깔끔한 4~9초 발화 클립을 추출해 Cross-lingual 참조 음성으로 사용
+    min_duration_sec: 4.0            # 4~9초 클린 발화 클립 선택
     max_duration_sec: 9.0
     min_snr_db: 18.0
+    top_k_multi_refs: 3              # 🔥 [음색 고도화 1] 단일 참조 대신 상위 3개 클린 구간 멀티 레퍼런스 추출 (음색 평균화)
+    prefer_raw_unseparated_audio: true # 🔥 [음색 고도화 2] BGM이 거의 없는 구간(SIR >= 22dB)은 Demucs 고주파 손실이 없는 raw_44k.wav 원본 파형에서 직접 추출
+    min_raw_sir_db: 22.0             # 보컬 대 배경음 에너지 비율(Signal-to-Interference Ratio) 임계값
 
 stage3_translator:
   direction: "en_to_ko"
   engine: "llama_cpp_gguf"
   model_path: "models/qwen2.5-3b-en2ko-dubbing.Q4_K_M.gguf"
-  n_gpu_layers: -1                   # 3B Q4_K_M(~1.95GB) 전 레이어 GPU 로드 (Peak VRAM ~2.35GB)
+  # 🔥 [번역 고도화 1] 7B/8B 고성능 한국어 모델(EXAONE-3.5-7.8B / Qwen2.5-7B Q4_K_M) 사용 시
+  # partial_gpu_layers: 22 로 설정하면 앞 22개 레이어(~2.5GB)만 VRAM에 올리고 나머지는 시스템 RAM으로 오프로딩하여 4GB GPU에서 구동 가능
+  fallback_7b_model_path: "models/exaone-3.5-7.8b-instruct.Q4_K_M.gguf"
+  n_gpu_layers: -1                   # 3B 모델은 전 레이어(-1) GPU 로드 (~2.35GB), 7B 모델 자동 감지 시 22 레이어로 제한
+  partial_gpu_layers_for_7b: 22
   n_ctx: 2048
-  batch_sliding_window: 8
-  korean_syllable_rate_per_sec: 4.9  # 한국어 강의 표준 발화 속도: 초당 약 4.8~5.0 발화 음절
+  # 🔥 [번역 고도화 2] "Step 1: 앞뒤 슬라이딩 윈도우 문맥 기반 의미 번역" -> "Step 2: 한국어 내 구어체 길이 조율 패러프레이징" 2-Step 체이닝
+  two_step_translation_chain: true
+  sliding_window_context_sentences: 2 # 앞뒤 2문장씩 문맥을 함께 제공하여 대명사/어조/전문용어 일관성 유지
+  korean_syllable_rate_per_sec: 4.9
   syllable_rate_per_sec:
     ko: 4.9
   # 🔥 PS-TTS (arXiv:2604.09111v4) 기반 Zero-VRAM 다중 후보 리랭커 통합 설정
   pstts_reranker:
-    enabled: true                    # 활성화 시 LLM이 K개의 번역 후보를 생성하고 CPU PS-Reranker가 최고점 후보 1개 채택
-    num_candidates: 3                # 문장당 생성할 한국어 패러프레이징 후보 수 (K=3)
-    mode: "closeup_interview"        # 프리셋: "closeup_interview" (립싱크 모음 강화), "lecture_slide" (길이/의미 강화), "balanced"
+    enabled: true
+    num_candidates: 3
+    mode: "closeup_interview"
 
 stage4_tts_and_sync:
   tts:
-    engine: "gpt_sovits_v2"          # 영어 참조 음성(prompt_lang="en") -> 한국어 합성(text_lang="ko") 교차 언어 클로닝
+    engine: "gpt_sovits_v2"          # Stage 4-A: 멀티 레퍼런스 기반 한국어 운율/발음 합성
     prompt_lang: "en"
     text_lang: "ko"
     device: "cuda"
@@ -85,14 +94,29 @@ stage4_tts_and_sync:
     cnhubert_device: "cuda"
     gpt_weights_path: "models/speaker_gpt_fp16.ckpt"
     sovits_weights_path: "models/speaker_sovits_fp16.pth"
+    # 🔥 [음색 고도화 3] 원화자 음색 이탈 방지용 저온(Low-Temperature) 샘플링 파라미터
+    temperature: 0.65                # 기존 1.0 -> 0.65 (음색 흔들림 및 기계음 억제)
+    top_p: 0.75                      # 기존 1.0 -> 0.75
+    top_k: 8                         # 기존 15 -> 8
+    use_multi_ref_averaging: true    # Stage 2에서 추출한 Top-3 참조 음성의 화자 임베딩 평균화 적용
+  # 🔥 [음색 고도화 4] Stage 4-B: RVC v2 (Retrieval-based Voice Conversion) 2-Stage 성대 음색 복원기
+  rvc_refiner:
+    enabled: true                    # GPT-SoVITS 언로드 직후 RVC v2 단독 로드(Peak VRAM ~1.10GB)하여 원화자 성대/포먼트 1:1 복원
+    device: "cuda"
+    is_half: true
+    model_path: "models/speaker_rvc_v2_fp16.pth"
+    index_path: "models/speaker_rvc_v2.index"
+    index_rate: 0.75                 # 원화자 특징 검색 인덱스 반영 비율 (0.75 권장: 발음 선명도 + 원화자 음색 동시 확보)
+    f0_method: "rmvpe"               # RMVPE 피치 추출기 (FP16 구동 시 ~350MB VRAM, 억양 보존력 최고)
+    protect_voiceless: 0.33          # 한국어 자음(숨소리/파열음) 뭉개짐 방지 계수
   sync_loop:
-    min_acceptable_ratio: 0.85       # R < 0.85 이면 최대 0.90x 감속 후 무음 패딩
-    max_acceptable_ratio: 1.20       # R > 1.20 이면 초과 큐(retry_queue)에 넣고 한국어 축약 재번역
-    max_ping_pong_retries: 2         # LLM <-> TTS 교차 스왑 최대 2회
+    min_acceptable_ratio: 0.85
+    max_acceptable_ratio: 1.20
+    max_ping_pong_retries: 2
     hard_cap_max_speed: 1.25
 
 stage5_post_mix:
-  device: "cpu"                      # 전 과정 CPU 수행 (VRAM 0MB)
+  device: "cpu"                      # 전 과정 CPU DSP 수행 (VRAM 0MB)
   time_stretch_engine: "pyrubberband"
   target_lufs: -16.0
   true_peak_dbtp: -1.5

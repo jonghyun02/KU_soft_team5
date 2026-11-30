@@ -138,6 +138,12 @@ def build_train_parser() -> argparse.ArgumentParser:
 
     parser.add_argument("--data-dir", type=Path, default=None, help="전처리된 학습 .pt 폴더 경로")
     parser.add_argument("--val-data-dir", type=Path, default=None, help="전처리된 검증(val) .pt 폴더 경로")
+    parser.add_argument(
+        "--sample-size",
+        type=int,
+        default=5000,
+        help="에폭당 비복원 우선 추출로 학습에 사용할 파일 수 (기본값: 5000, 0이면 전체 사용)",
+    )
     parser.add_argument("--crop-frames", type=int, default=None, help="최대 시퀀스 프레임 수")
     parser.add_argument("--num-workers", type=int, default=0, help="DataLoader 워커 수")
     parser.add_argument("--epochs", type=int, default=3, help="총 학습 에폭 수")
@@ -204,6 +210,26 @@ def build_train_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--grad-clip", type=float, default=1.0, help="Gradient clipping norm")
     parser.add_argument("--cfg-dropout", type=float, default=0.1, help="CFG 조건 드롭아웃 확률")
+    parser.add_argument(
+        "--pad-text-weight",
+        type=float,
+        default=0.10,
+        help="전체 텍스트 손실 중 PAD(3) 침묵 토큰에 할당할 동적 가중치 비율 (기본값: 0.10)",
+    )
+    parser.add_argument(
+        "--sp-model",
+        "--tokenizer",
+        dest="sp_model",
+        type=Path,
+        default=None,
+        help="에폭별 실시간 한국어 번역 프리뷰 디코딩용 SentencePiece 모델 경로 (.model)",
+    )
+    parser.add_argument(
+        "--preview-samples",
+        type=int,
+        default=2,
+        help="에폭 종료마다 실제 한국어 스트리밍 번역 결과를 콘솔에 출력할 샘플 수 (기본값: 2)",
+    )
     parser.add_argument("--no-amp", action="store_true", help="CUDA 혼합 정밀도 비활성화")
     parser.add_argument(
         "--save-every",

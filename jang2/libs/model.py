@@ -393,11 +393,12 @@ class EDarchModel(nn.Module):
         codes: torch.Tensor,
         speaker_sim_bins: torch.Tensor,
         cfg_dropout_prob: float = 0.1,
-        pad_text_weight: float = 0.5,
+        pad_text_weight: float = 0.10,
+        eos_text_weight: float = 1.5,
         semantic_audio_weight: float = 10.0,
-        source_audio_weight: float = 0.2,
+        source_audio_weight: float = 0.05,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        """Stage 1 지도학습을 위해 지연 공간에서 가중 교차 엔트로피 텍스트·오디오 손실을 계산합니다."""
+        """Stage 1 지도학습을 위해 동적 PAD 빈도 정규화가 적용된 텍스트·오디오 손실을 계산합니다."""
         (
             delayed_text_logits,
             delayed_audio_logits,
@@ -411,17 +412,45 @@ class EDarchModel(nn.Module):
 
         t_delay = self.cfg.delays[0]
         t_targets_grid = dep_target_inputs[:, :1, :]
-        t_mask = (s_idx >= t_delay) & (t_targets_grid != self.cfg.zero_token_id)
+        t_mask = (
+            (s_idx >= t_delay)
+            & (t_targets_grid >= 0)
+            & (t_targets_grid < self.cfg.text_card)
+        )
         t_targets = t_targets_grid[t_mask]
         t_logits = delayed_text_logits[t_mask]
+        non_pad_acc = 0.0
+        pred_word_rate = 0.0
         if t_targets.numel() > 0:
             t_ce = F.cross_entropy(t_logits.float(), t_targets, reduction="none")
-            t_weights = torch.where(
-                t_targets == self.cfg.text_pad_id,
-                torch.full_like(t_ce, pad_text_weight, dtype=torch.float32),
-                torch.ones_like(t_ce, dtype=torch.float32),
-            )
-            text_loss = (t_ce * t_weights).sum() / t_weights.sum().clamp_min(1e-6)
+            is_pad = t_targets == self.cfg.text_pad_id
+            is_non_pad = ~is_pad
+            pad_alpha = float(max(0.01, min(0.50, pad_text_weight)))
+
+            if bool(is_non_pad.any().item()) and bool(is_pad.any().item()):
+                non_pad_targets = t_targets[is_non_pad]
+                non_pad_ce = t_ce[is_non_pad]
+                word_w = torch.where(
+                    non_pad_targets == self.cfg.text_eos_id,
+                    torch.full_like(non_pad_ce, eos_text_weight),
+                    torch.ones_like(non_pad_ce),
+                )
+                word_loss = (non_pad_ce * word_w).sum() / word_w.sum().clamp_min(1e-6)
+                pad_loss = t_ce[is_pad].mean()
+                text_loss = (1.0 - pad_alpha) * word_loss + pad_alpha * pad_loss
+            elif bool(is_non_pad.any().item()):
+                text_loss = t_ce[is_non_pad].mean()
+            else:
+                text_loss = t_ce.mean() * pad_alpha
+
+            with torch.no_grad():
+                if bool(is_non_pad.any().item()):
+                    preds_at_words = t_logits[is_non_pad].argmax(dim=-1)
+                    true_words = t_targets[is_non_pad]
+                    non_pad_acc = float((preds_at_words == true_words).float().mean().item())
+                    pred_word_rate = float(
+                        (preds_at_words != self.cfg.text_pad_id).float().mean().item()
+                    )
         else:
             text_loss = delayed_text_logits.float().sum() * 0.0
 
@@ -440,7 +469,8 @@ class EDarchModel(nn.Module):
         a_mask = (
             (s_idx >= audio_delays)
             & dep_step_valid
-            & (a_targets_grid != self.cfg.zero_token_id)
+            & (a_targets_grid >= 0)
+            & (a_targets_grid < self.cfg.audio_card)
         )
         a_weight_grid = cb_weights.view(1, self.train_dep_q, 1).expand_as(a_mask)
         a_targets = a_targets_grid[a_mask]
@@ -457,6 +487,8 @@ class EDarchModel(nn.Module):
             "loss": float(total_loss.detach().cpu()),
             "text_loss": float(text_loss.detach().cpu()),
             "audio_loss": float(audio_loss.detach().cpu()),
+            "word_acc": non_pad_acc,
+            "speak_rate": pred_word_rate,
         }
         return total_loss, metrics
 

@@ -23,6 +23,24 @@ class SpeakerProfile(BaseModel):
     reference_text: Optional[str] = None
     reference_duration_sec: float = 0.0
     snr_db: float = 0.0
+    # [v2.1 음색 고도화] Top-K 멀티 레퍼런스 오디오 경로 및 무손실 원본(raw_44k) 추출 여부
+    multi_reference_audio_paths: List[str] = Field(
+        default_factory=list,
+        description="화자 임베딩 평균화(Multi-Ref Averaging)를 위한 상위 K개 클린 참조 음성 리스트",
+    )
+    multi_reference_texts: List[str] = Field(default_factory=list)
+    extracted_from_raw_audio: bool = Field(
+        default=False,
+        description="Demucs 고주파 손실을 피해 원본 raw_44k.wav에서 직접 추출되었는지 여부",
+    )
+    rvc_model_path: Optional[str] = Field(
+        default=None,
+        description="Stage 4-B RVC v2 음색 복원용 화자별 가중치(.pth) 경로",
+    )
+    rvc_index_path: Optional[str] = Field(
+        default=None,
+        description="Stage 4-B RVC v2 특징 검색 인덱스(.index) 경로",
+    )
 
 
 class DubbingSegment(BaseModel):
@@ -34,12 +52,16 @@ class DubbingSegment(BaseModel):
     trailing_gap_sec: float = 0.0
     allowed_duration_sec: float = 0.0
 
-    # STT & Translation
+    # STT & 2-Step Translation (v2.1: Step 1 의미 번역 -> Step 2 구어체 길이 조율 후보군)
     source_text: str = ""
     target_char_budget: int = 0
+    draft_semantic_ko: str = Field(
+        default="",
+        description="Step 1 슬라이딩 윈도우 문맥 기반으로 생성된 무제약 자연스러운 한국어 1차 번역",
+    )
     translation_candidates: List[str] = Field(
         default_factory=list,
-        description="Stage 3 LLM이 생성한 K개의 한국어 구어체 번역 후보군",
+        description="Step 2 한국어 내 패러프레이징으로 조율된 K개의 구어체 번역 후보군",
     )
     translated_text: str = ""
     actual_char_count: int = 0
@@ -50,9 +72,13 @@ class DubbingSegment(BaseModel):
     ps_semantic_score: float = 0.0
     ps_total_score: float = 0.0
 
-    # TTS & Sync Loop
+    # TTS & RVC v2 2-Stage Voice Cloning & Sync Loop
     tts_attempts: int = 0
     raw_tts_path: Optional[str] = None
+    rvc_refined_tts_path: Optional[str] = Field(
+        default=None,
+        description="Stage 4-B RVC v2 성대 음색 변환이 완료된 고충실도 더빙 오디오 경로",
+    )
     raw_tts_duration_sec: float = 0.0
     duration_ratio: float = 1.0
     needs_retranslation: bool = False

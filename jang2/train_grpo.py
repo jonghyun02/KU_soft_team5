@@ -9,7 +9,7 @@ from libs.env import ensure_venv_and_reexec
 
 
 def main() -> None:
-    """CLI 인자를 파싱하고 가상환경을 준비한 뒤 Stage 2 GRPO 강화학습 루프를 실행합니다."""
+    """CLI 인자를 파싱하고 가상환경을 확인한 뒤 Stage 2 GRPO 강화학습 루프를 실행합니다."""
     parser = build_grpo_parser()
     args = parser.parse_args()
     ensure_venv_and_reexec(
