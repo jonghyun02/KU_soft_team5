@@ -13,7 +13,7 @@ from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 import torch
 
-from libs.codec import MiniMimiCodec
+from libs.audio_encoder import WHISPER_MEL_FRAMES_PER_EDARCH_FRAME
 from libs.config import EDarchConfig
 from libs.env import atomic_torch_save, setup_device
 from libs.grpo_rollout import (
@@ -79,6 +79,7 @@ def compute_grpo_loss(
     top_k_audio: int = 0,
     eos_suppress_steps: int = 0,
     cfg_coef: float = 1.0,
+    src_mel: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, dict[str, float]]:
     """텍스트 및 오디오 코드북에 대한 Clipped Surrogate 정책 손실과 Schulman k3 KL 페널티를 계산합니다."""
     new_lp = policy_model.compute_token_log_probs(
@@ -90,6 +91,7 @@ def compute_grpo_loss(
         top_k_audio=top_k_audio,
         eos_suppress_steps=eos_suppress_steps,
         cfg_coef=cfg_coef,
+        src_mel=src_mel,
     )
     dev = rollout_codes.device
     bsz = rollout_codes.shape[0]
@@ -246,8 +248,6 @@ def run_grpo_training(args: argparse.Namespace) -> None:
     global_step = 0
     best_val_reward = float("-inf")
     resume_ckpt = None
-    codec_type = "external_mimi" if args.data_dir is not None else "mini_demo"
-    saved_codec_state = None
     default_sim_bin: Optional[int] = None
 
     if args.resume is not None:
@@ -256,37 +256,27 @@ def run_grpo_training(args: argparse.Namespace) -> None:
         print(f"[GRPO] Stage 2 체크포인트에서 재개: {args.resume}")
         resume_ckpt = torch.load(args.resume, map_location="cpu", weights_only=True)
         cfg = EDarchConfig.from_dict(resume_ckpt["config"])
-        cfg.train_on_source_audio = False
-        codec_type = resume_ckpt.get("codec_type", codec_type)
-        saved_codec_state = resume_ckpt.get("codec_state_dict")
         if resume_ckpt.get("default_sim_bin") is not None:
             default_sim_bin = int(resume_ckpt["default_sim_bin"])
         best_val_reward = float(resume_ckpt.get("best_val_reward", float("-inf")))
         policy_model = EDarchModel(cfg)
-        policy_model.load_state_dict_for_inference(resume_ckpt["model_state_dict"])
+        policy_model.load_state_dict(resume_ckpt["model_state_dict"], strict=True)
         start_epoch = int(resume_ckpt.get("epoch", 0)) + 1
         global_step = int(resume_ckpt.get("global_step", 0))
     elif args.init_from is not None and args.init_from.exists():
         print(f"[GRPO] Stage 1 초기 정책 로드: {args.init_from}")
         init_ckpt = torch.load(args.init_from, map_location="cpu", weights_only=True)
         cfg = EDarchConfig.from_dict(init_ckpt["config"])
-        cfg.train_on_source_audio = False
-        codec_type = init_ckpt.get("codec_type", codec_type)
-        saved_codec_state = init_ckpt.get("codec_state_dict")
         if init_ckpt.get("default_sim_bin") is not None:
             default_sim_bin = int(init_ckpt["default_sim_bin"])
         policy_model = EDarchModel(cfg)
-        policy_model.load_state_dict_for_inference(init_ckpt["model_state_dict"])
+        policy_model.load_state_dict(init_ckpt["model_state_dict"], strict=True)
         del init_ckpt
     else:
-        print(
-            f"[GRPO] Stage 1 체크포인트({args.init_from}) 없음 -> '{args.preset}' 프리셋으로 새 정책 초기화"
+        raise FileNotFoundError(
+            f"Stage 2 GRPO를 시작할 Stage 1 체크포인트를 찾을 수 없습니다: {args.init_from} "
+            "(먼저 train.py 또는 sampling_train.py로 Stage 1 SFT를 완료해 주세요.)"
         )
-        cfg = EDarchConfig.from_preset(args.preset)
-        cfg.train_on_source_audio = False
-        if args.ko_vocab_size is not None:
-            cfg.text_card = args.ko_vocab_size
-        policy_model = EDarchModel(cfg)
 
     if default_sim_bin is None:
         default_sim_bin = cfg.num_speaker_sim_bins - 1
@@ -304,7 +294,7 @@ def run_grpo_training(args: argparse.Namespace) -> None:
         if ref_source_path is not None:
             ref_ckpt = torch.load(ref_source_path, map_location="cpu", weights_only=True)
             ref_model = EDarchModel(copy.deepcopy(cfg))
-            ref_model.load_state_dict_for_inference(ref_ckpt["model_state_dict"])
+            ref_model.load_state_dict(ref_ckpt["model_state_dict"], strict=True)
             del ref_ckpt
         else:
             ref_model = copy.deepcopy(policy_model)
@@ -326,59 +316,48 @@ def run_grpo_training(args: argparse.Namespace) -> None:
         policy_model.set_gradient_checkpointing(True)
         print("[GRPO] Gradient Checkpointing 활성화됨")
 
-    demo_codec: Optional[MiniMimiCodec] = None
-    if args.data_dir is None:
-        demo_codec = MiniMimiCodec(cfg).to(device).eval()
-        if saved_codec_state is not None:
-            demo_codec.load_state_dict(saved_codec_state)
-    saved_codec_state = None
-
     sp_model_path = discover_spm_tokenizer_path(
         getattr(args, "sp_model", None),
         [args.data_dir, getattr(args, "val_data_dir", None)],
+        prefer_hf=True,
     )
     sp_decode_fn = build_korean_decode_fn(sp_model_path, cfg)
-    if sp_model_path is not None and sp_decode_fn is not None:
-        print(f"[GRPO] 한국어 SentencePiece 토크나이저 연결 완료: {sp_model_path}")
+    if sp_decode_fn is not None:
+        tok_label = sp_model_path if sp_model_path is not None else cfg.pretrained_llm_name
+        print(f"[GRPO] 한국어 토크나이저 연결 완료: {tok_label}")
 
     custom_reward_fn: Optional[Callable[[GRPOPromptSample, RolloutBatch, int], float]] = None
     if args.hooks_module is not None:
         mod = importlib.import_module(args.hooks_module)
         custom_reward_fn = getattr(mod, "custom_reward_fn", None)
 
-    prompt_dataset: Optional[GRPOPromptDataset] = None
+    if args.data_dir is None:
+        raise ValueError("Stage 2 GRPO 강화학습에는 전처리된 .pt 데이터 폴더(--data-dir)가 필수입니다.")
+
+    prompt_dataset = GRPOPromptDataset(
+        data_dir=args.data_dir,
+        crop_src_frames=args.crop_src_frames,
+        cfg=cfg,
+        default_sim_bin=default_sim_bin,
+    )
+    prompts_per_epoch = len(prompt_dataset)
+    preview_pt_files: List[Path] = list(prompt_dataset.files[:2])
     val_prompt_dataset: Optional[GRPOPromptDataset] = None
-    preview_pt_files: List[Path] = []
-    if args.data_dir is not None:
-        prompt_dataset = GRPOPromptDataset(
-            data_dir=args.data_dir,
+    print(
+        f"[GRPO] 프롬프트 데이터셋 로드 완료: {prompts_per_epoch}개 샘플 "
+        f"(group_size={args.group_size}, crop_src_frames={args.crop_src_frames})"
+    )
+
+    val_dir = getattr(args, "val_data_dir", None)
+    if val_dir is not None and val_dir.exists() and any(val_dir.rglob("*.pt")):
+        val_prompt_dataset = GRPOPromptDataset(
+            data_dir=val_dir,
             crop_src_frames=args.crop_src_frames,
             cfg=cfg,
             default_sim_bin=default_sim_bin,
         )
-        prompts_per_epoch = len(prompt_dataset)
-        preview_pt_files = list(prompt_dataset.files[:2])
-        print(
-            f"[GRPO] 프롬프트 데이터셋 로드 완료: {prompts_per_epoch}개 샘플 "
-            f"(group_size={args.group_size}, crop_src_frames={args.crop_src_frames})"
-        )
-
-        val_dir = getattr(args, "val_data_dir", None)
-        if val_dir is not None and val_dir.exists() and any(val_dir.rglob("*.pt")):
-            val_prompt_dataset = GRPOPromptDataset(
-                data_dir=val_dir,
-                crop_src_frames=args.crop_src_frames,
-                cfg=cfg,
-                default_sim_bin=default_sim_bin,
-            )
-            preview_pt_files = list(val_prompt_dataset.files[:2])
-            print(f"[GRPO] 검증(val) 프롬프트 데이터셋 로드 완료: {len(val_prompt_dataset)}개 샘플 ({val_dir})")
-    else:
-        prompts_per_epoch = args.steps_per_epoch
-        print(
-            f"[GRPO] --data-dir 미지정 -> 합성 프롬프트 데모 모드 "
-            f"(epochs={args.epochs}, steps/epoch={prompts_per_epoch}, G={args.group_size})"
-        )
+        preview_pt_files = list(val_prompt_dataset.files[:2])
+        print(f"[GRPO] 검증(val) 프롬프트 데이터셋 로드 완료: {len(val_prompt_dataset)}개 샘플 ({val_dir})")
 
     outer_updates_per_epoch = max(1, math.ceil(prompts_per_epoch / args.grad_accum_steps))
     total_updates = outer_updates_per_epoch * max(1, args.epochs)
@@ -434,40 +413,14 @@ def run_grpo_training(args: argparse.Namespace) -> None:
         print(f"[GRPO] 이미 epoch {start_epoch - 1}까지 완료되어 있습니다 (--epochs={args.epochs}).")
         return
 
-    def _build_synthetic_prompts() -> List[GRPOPromptSample]:
-        assert demo_codec is not None
-        out: List[GRPOPromptSample] = []
-        s_len = max(4, args.demo_src_frames)
-        n_samples = s_len * demo_codec.hop_length
-        for i in range(prompts_per_epoch):
-            with torch.no_grad():
-                wav = torch.randn(1, 1, n_samples, device=device) * 0.1
-                codes = demo_codec.encode(wav).squeeze(0).cpu()
-                sil_wav = torch.zeros(1, 1, 4 * demo_codec.hop_length, device=device)
-                sil_c = demo_codec.encode(sil_wav).squeeze(0)[:, -1:].cpu()
-            ref_toks = torch.randint(4, min(64, cfg.text_card), (max(3, s_len // 3),)).tolist()
-            out.append(
-                GRPOPromptSample(
-                    name=f"demo_{i:03d}",
-                    src_codes=codes,
-                    silence_code=sil_c,
-                    ref_tokens=[int(t) for t in ref_toks],
-                    src_start_frames=[0],
-                    src_end_frames=[s_len],
-                    ref_token_groups=[[int(t) for t in ref_toks]],
-                    sim_bin=default_sim_bin,
-                )
-            )
-        return out
-
     best_save_path = args.save_path.with_name(f"{args.save_path.stem}_best{args.save_path.suffix}")
     last_metrics: dict[str, float] = {}
 
     def _build_grpo_payload(ep_val: int, metrics_val: dict[str, float]) -> dict[str, Any]:
-        payload: dict[str, Any] = {
+        return {
             "config": asdict(cfg),
             "stage": "grpo_stage2",
-            "codec_type": codec_type,
+            "codec_type": "external_mimi",
             "optim_type": optim_type,
             "default_sim_bin": default_sim_bin,
             "rollout_cfg_coef": float(args.rollout_cfg_coef),
@@ -480,19 +433,10 @@ def run_grpo_training(args: argparse.Namespace) -> None:
             "global_step": global_step,
             "last_metrics": dict(metrics_val),
         }
-        if demo_codec is not None:
-            payload["codec_state_dict"] = demo_codec.state_dict()
-        return payload
 
     for epoch in range(start_epoch, args.epochs + 1):
         ep_t0 = time.perf_counter()
-        if prompt_dataset is not None:
-            perm = torch.randperm(len(prompt_dataset)).tolist()
-            prompt_indices = perm
-            synth_prompts: Optional[List[GRPOPromptSample]] = None
-        else:
-            synth_prompts = _build_synthetic_prompts()
-            prompt_indices = list(range(len(synth_prompts)))
+        prompt_indices = torch.randperm(len(prompt_dataset)).tolist()
 
         num_prompts = len(prompt_indices)
         epoch_stats: List[dict[str, float]] = []
@@ -509,17 +453,13 @@ def run_grpo_training(args: argparse.Namespace) -> None:
                     EDarchSequenceLogProbs,
                     Optional[EDarchSequenceLogProbs],
                     int,
+                    torch.Tensor,
                 ]
             ] = []
             win_reward_stats: List[dict[str, float]] = []
 
-            for step_offset, p_idx in enumerate(win_indices, start=1):
-                global_prompt_idx = win_start + step_offset
-                if prompt_dataset is not None:
-                    prompt = prompt_dataset[p_idx]
-                else:
-                    assert synth_prompts is not None
-                    prompt = synth_prompts[p_idx]
+            for p_idx in win_indices:
+                prompt = prompt_dataset[p_idx]
 
                 rollout = rollout_group_trajectories(
                     model=policy_model,
@@ -563,6 +503,7 @@ def run_grpo_training(args: argparse.Namespace) -> None:
                     continue
 
                 roll_codes_gpu = rollout.rollout_codes
+                roll_mel_gpu = rollout.rollout_src_mel
                 sim_bins_gpu = torch.full(
                     (args.group_size,), prompt.sim_bin, dtype=torch.long, device=device
                 )
@@ -580,6 +521,7 @@ def run_grpo_training(args: argparse.Namespace) -> None:
                             top_k_audio=args.top_k_audio,
                             eos_suppress_steps=rollout.eos_suppress_steps,
                             cfg_coef=args.rollout_cfg_coef,
+                            src_mel=roll_mel_gpu,
                         )
                     old_lp_cpu = _move_seq_lp(old_lp_gpu, cpu_dev)
                     del old_lp_gpu
@@ -588,6 +530,7 @@ def run_grpo_training(args: argparse.Namespace) -> None:
                     if ref_model is not None and args.kl_coef > 0.0:
                         ref_codes = roll_codes_gpu.to(ref_device, non_blocking=True)
                         ref_bins = sim_bins_gpu.to(ref_device, non_blocking=True)
+                        ref_mel = roll_mel_gpu.to(ref_device, non_blocking=True)
                         with torch.amp.autocast(
                             device_type=ref_device.type,
                             dtype=amp.dtype,
@@ -602,9 +545,10 @@ def run_grpo_training(args: argparse.Namespace) -> None:
                                 top_k_audio=args.top_k_audio,
                                 eos_suppress_steps=rollout.eos_suppress_steps,
                                 cfg_coef=args.rollout_cfg_coef,
+                                src_mel=ref_mel,
                             )
                         ref_lp_cpu = _move_seq_lp(ref_lp_dev, cpu_dev)
-                        del ref_lp_dev, ref_codes, ref_bins
+                        del ref_lp_dev, ref_codes, ref_bins, ref_mel
 
                 window_records.append(
                     (
@@ -614,6 +558,7 @@ def run_grpo_training(args: argparse.Namespace) -> None:
                         old_lp_cpu,
                         ref_lp_cpu,
                         rollout.eos_suppress_steps,
+                        roll_mel_gpu.detach().cpu(),
                     )
                 )
 
@@ -635,10 +580,12 @@ def run_grpo_training(args: argparse.Namespace) -> None:
                     old_lp_c,
                     ref_lp_c,
                     sup_steps,
+                    mel_cpu,
                 ) in window_records:
                     codes_g = codes_cpu.to(device, non_blocking=True)
                     bins_g = bins_cpu.to(device, non_blocking=True)
                     adv_g = adv_cpu.to(device, non_blocking=True)
+                    mel_g = mel_cpu.to(device, non_blocking=True)
 
                     with torch.amp.autocast(
                         device_type=device.type, dtype=amp.dtype, enabled=amp.enabled
@@ -659,6 +606,7 @@ def run_grpo_training(args: argparse.Namespace) -> None:
                             top_k_audio=args.top_k_audio,
                             eos_suppress_steps=sup_steps,
                             cfg_coef=args.rollout_cfg_coef,
+                            src_mel=mel_g,
                         )
                         scaled_loss = loss / float(accum_denom)
 
@@ -772,5 +720,3 @@ def run_grpo_training(args: argparse.Namespace) -> None:
         if improved_val:
             atomic_torch_save(checkpoint, best_save_path)
             print(f"  -> 최고 검증 보상(reward={best_val_reward:+.4f}) 갱신 저장됨: {best_save_path}")
-
-    print(f"\n[Done] Stage 2 GRPO 강화학습 완료 (최종 체크포인트: {args.save_path})")

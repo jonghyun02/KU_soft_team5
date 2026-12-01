@@ -37,11 +37,12 @@ from libs.codec import (
 )
 from libs.env import atomic_torch_save
 from libs.tokenizer import (
-    TEXT_EOS_ID,
-    TEXT_PAD_ID,
     clean_transcript_text,
     normalize_korean_text,
 )
+
+DEFAULT_TEXT_EOS_ID = 151643
+DEFAULT_TEXT_PAD_ID = 151662
 
 logger = logging.getLogger(__name__)
 
@@ -551,18 +552,23 @@ def extract_prompt_24k_from_file(
     return fallback[:target] if fallback.numel() > 0 else torch.zeros(target, dtype=torch.float32)
 
 
-def validate_ko_token_ids(ko_token_ids: Sequence[int], text_card: Optional[int]) -> None:
+def validate_ko_token_ids(
+    ko_token_ids: Sequence[int],
+    text_card: Optional[int],
+    text_eos_id: int = DEFAULT_TEXT_EOS_ID,
+    text_pad_id: int = DEFAULT_TEXT_PAD_ID,
+) -> None:
     """인코딩된 한국어 토큰 ID들이 허용 어휘 범위에 속하며 특수 예약 토큰을 침범하지 않는지 검증합니다."""
     if any(
         tid < 0
-        or tid in (TEXT_EOS_ID, TEXT_PAD_ID)
+        or tid in (text_eos_id, text_pad_id)
         or (text_card is not None and tid >= text_card)
         for tid in ko_token_ids
     ):
         upper_msg = f", < {text_card}" if text_card is not None else ""
         raise ValueError(
             f"ko_sp_encode_fn 출력에 허용 범위를 벗어난 토큰(0 이상{upper_msg}) 또는 "
-            f"예약 특수 토큰(EOS={TEXT_EOS_ID}, PAD={TEXT_PAD_ID})이 포함되어 있습니다."
+            f"예약 특수 토큰(EOS={text_eos_id}, PAD={text_pad_id})이 포함되어 있습니다."
         )
 
 
@@ -689,6 +695,9 @@ def assemble_multistream_example(
     align_mode: str,
     mask_target_audio: bool = False,
     hard_max_frames: Optional[int] = None,
+    text_eos_id: int = DEFAULT_TEXT_EOS_ID,
+    text_pad_id: int = DEFAULT_TEXT_PAD_ID,
+    extract_src_mel_bins: int = 80,
 ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, Any]]:
     """배치된 한/영 오디오 조각과 토큰 타임스탬프로부터 `[1 + 2Q, T]` 코드 텐서와 정합된 메타데이터를 생성합니다."""
     audio_end_frames = (
@@ -735,18 +744,29 @@ def assemble_multistream_example(
         if end_s > start_s:
             en_timeline[start_s:end_s] = en_w[: end_s - start_s]
 
-    ko_text_stream = torch.full((1, total_frames), TEXT_PAD_ID, dtype=torch.long)
+    ko_text_stream = torch.full((1, total_frames), text_pad_id, dtype=torch.long)
     for _, _, tok_pos in ko_placements:
         for f_pos, tid in tok_pos:
             if 0 <= f_pos < eos_frame:
                 ko_text_stream[0, f_pos] = int(tid)
-    ko_text_stream[0, eos_frame] = TEXT_EOS_ID
+    ko_text_stream[0, eos_frame] = text_eos_id
 
-    en_codes = encode_mimi_timeline(en_timeline, mimi_encode_fn, total_frames, expected_q)
+    from libs.audio_encoder import extract_whisper_log_mel
+
+    src_mel_fp16 = (
+        extract_whisper_log_mel(
+            en_timeline,
+            orig_sr=SAMPLE_RATE,
+            n_mels=int(extract_src_mel_bins),
+            target_edarch_frames=total_frames,
+        )
+        .to(dtype=torch.float16)
+        .cpu()
+    )
     del en_timeline
 
     if mask_target_audio:
-        q_out = expected_q if expected_q is not None else int(en_codes.shape[0])
+        q_out = expected_q if expected_q is not None else 8
         ko_codes = torch.full((q_out, total_frames), ZERO_TOKEN_ID, dtype=torch.long)
         ko_speech_only = torch.zeros(0, dtype=torch.float32)
     else:
@@ -768,13 +788,10 @@ def assemble_multistream_example(
             else ko_timeline[: total_frames * SAMPLES_PER_FRAME].clone()
         )
         del ko_timeline
-        if ko_codes.shape[0] != en_codes.shape[0]:
-            raise ValueError(
-                f"타깃/소스 코드북 수 불일치: ko={ko_codes.shape[0]}, en={en_codes.shape[0]}"
-            )
 
-    codes = torch.cat([ko_text_stream, ko_codes, en_codes], dim=0)
+    codes = torch.cat([ko_text_stream, ko_codes], dim=0)
     metadata: Dict[str, Any] = {
+        "src_mel": src_mel_fp16,
         "src_start_frames": final_starts,
         "src_end_frames": final_ends,
         "ref_token_groups": final_groups,

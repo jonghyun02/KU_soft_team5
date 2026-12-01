@@ -258,28 +258,6 @@ def parse_71693_split(
     return final_grouped
 
 
-def extract_sublabel_korean_sentences(
-    sublabel_dirs: Sequence[Path],
-    num_io_threads: int = 16,
-) -> List[str]:
-    """Sublabel 한국어 학술 강연 문장을 저메모리로 추출합니다."""
-    if not sublabel_dirs:
-        return []
-    _, json_paths = fast_scandir_files(sublabel_dirs, ".json")
-    sentences: List[str] = []
-    for payload in batched_pool_map(
-        _read_json_str, json_paths, num_workers=num_io_threads, batch_size=512
-    ):
-        if not isinstance(payload, list):
-            continue
-        for rec in payload:
-            if isinstance(rec, dict):
-                s = clean_transcript_text(rec.get("source_sentence"))
-                if s:
-                    sentences.append(s)
-    return sentences
-
-
 def parse_71379_split(
     layout: SplitLayout71379,
     en_accent: str = "all",

@@ -1,26 +1,29 @@
 """
-Stage 4: 2-Stage Voice Cloning (GPT-SoVITS v2 멀티 레퍼런스 합성 + RVC v2 성대 음색 복원) 및 길이 비율 판별기 (v2.1).
-- [v2.1 음색 복제력 극대화 — 2-Stage Voice Cloning Architecture]:
-  1) Stage 4-A (GPT-SoVITS v2 FP16, Peak VRAM ~2.60GB):
-     - Stage 2에서 무손실 원본(`raw_44k.wav`) 우선으로 추출한 Top-3 클린 참조 음성(`multi_reference_audio_paths`)의
-       화자 임베딩을 평균화(Multi-Ref Speaker Embedding Averaging)하여 입력합니다.
-     - 저온 샘플링(`temperature=0.65, top_p=0.75, top_k=8`)을 적용해 교차 언어(EN->KO) 합성 시 발생하는
-       음색 변질과 기계음을 억제하고 자연스러운 한국어 발음·억양(Prosody)을 생성한 뒤 즉시 언로드(VRAM -> 0GB)합니다.
-  2) Stage 4-B (RVC v2 FP16 + RMVPE, Peak VRAM ~1.10GB):
-     - GPT-SoVITS가 언로드된 직후 초경량 `RVC v2 (Retrieval-based Voice Conversion)`를 단독 로드하여,
-       한국어로 발음된 TTS 음성에 영어 원화자의 성대 포먼트와 고유 음색 특징(`.pth` + `.index`, `index_rate=0.75`)을
-       1:1로 덮어씌운 뒤 즉시 언로드(VRAM -> 0GB)합니다.
-- 전체 세그먼트의 앞뒤 무음을 트리밍하고 길이 비율 R = T_tts / T_allow 계산 후 R > 1.20 인 초과 세그먼트 목록을 반환합니다.
+Stage 4: 실제 교차 언어 음성 복제(Cross-Lingual Voice Cloning) TTS 합성 및 길이 비율 판별기 (v3.0).
+
+지원 엔진 (`stage4_tts_and_sync.tts.engine`):
+  - `gpt_sovits_v2`         : 공식 GPT-SoVITS v2 (HTTP api_v2.py 또는 in-process TTS_infer_pack, Top-3 멀티 레퍼런스 지원)
+  - `cosyvoice2`            : FunAudioLLM CosyVoice2-0.5B (`inference_cross_lingual`, EN->KO 최상급 음색/발음)
+  - `xtts_v2`               : Coqui XTTS-v2 (FP16 ~2.1GB VRAM, 4GB GPU 친화적, 멀티 레퍼런스 네이티브 지원)
+  - `chatterbox_multilingual`: Resemble AI Chatterbox Multilingual (`language_id="ko"`)
+
+선택적 Stage 4-B (`stage4_tts_and_sync.rvc_refiner`):
+  - 실제 RVC v2 모델 파일(`.pth`)과 `rvc_python` 패키지가 모두 존재하고 `enabled: true`일 때만 동작합니다.
+  - 실제 모델이 없을 때는 가짜 STFT 필터나 파일 복사를 수행하지 않고 Stage 4-A의 실제 음성 복제 출력을 그대로 사용합니다.
+
+버그 수정:
+  - 기존 edge-tts(InJoonNeural) + STFT EQ 필터 및 220Hz 사인파 더미 생성 코드 완전 제거.
+  - Batch Ping-Pong 재번역 후 재합성 시 시도 번호(`try{attempt}`)별 파일명을 사용해 기존 WAV가 재사용되던 캐시 버그 해결.
 """
 
 from __future__ import annotations
 
 import logging
-import shutil
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from src.schema import DubbingManifest, DubbingSegment
+from src.stages.tts_backends import BaseVoiceCloningTTSBackend, create_tts_backend
 from src.utils.audio_metrics import trim_and_measure_wav
 from src.utils.vram_manager import VRAMGuard
 
@@ -29,8 +32,8 @@ logger = logging.getLogger(__name__)
 
 class VoiceClonerTTS:
     """
-    GPT-SoVITS v2 (한국어 발음/운율 생성) + RVC v2 (원화자 성대/음색 1:1 복원)
-    2-Stage 순차 배치 음성 합성 및 발화 시간 초과 세그먼트 판별 모듈.
+    실제 오픈소스 음성 복제 TTS 백엔드(GPT-SoVITS v2 / CosyVoice2 / XTTS-v2 / Chatterbox)를
+    단독 로드하여 일괄 합성하고, 발화 길이 비율(R = T_tts / T_allow)을 판별하는 Stage 4 모듈.
     """
 
     def __init__(self, config: Dict[str, Any], work_dir: Path) -> None:
@@ -48,9 +51,9 @@ class VoiceClonerTTS:
         target_segments: List[DubbingSegment] | None = None,
     ) -> List[DubbingSegment]:
         """
-        1) [Stage 4-A] GPT-SoVITS v2 단독 로드(Peak ~2.60GB) -> 멀티 레퍼런스 기반 한국어 음성 일괄 생성 -> 즉시 언로드(0GB)
-        2) [Stage 4-B] RVC v2 단독 로드(Peak ~1.10GB) -> 생성된 음성에 원화자 성대/포먼트 음색 일괄 입히기 -> 즉시 언로드(0GB)
-        3) 길이 비율(R = T_tts / T_allow) 측정 후 허용 시간을 초과한(R > 1.20) 세그먼트 리스트 반환
+        1) [Stage 4-A] 실제 TTS 백엔드 단독 로드 -> 전체(또는 초과) 세그먼트 일괄 음성 합성 -> 즉시 VRAM 해제
+        2) [Stage 4-B] (선택) 실제 RVC v2 가중치가 존재하는 경우에만 성대 음색 보정 -> 즉시 VRAM 해제
+        3) [Stage 4-C] 앞뒤 무음 트리밍 및 발화 길이 비율(R = T_tts / T_allow) 평가 후 초과 큐 반환
         """
         segments_to_run = target_segments if target_segments is not None else manifest.segments
         if not segments_to_run:
@@ -59,27 +62,42 @@ class VoiceClonerTTS:
         tts_dir = self.work_dir / "temp" / "s4_tts"
         tts_dir.mkdir(parents=True, exist_ok=True)
 
+        engine_name = str(self.tts_cfg.get("engine", "gpt_sovits_v2"))
+        max_budget_mb = float(self.tts_cfg.get("vram_budget_mb", 3200.0))
+
         # ---------------------------------------------------------------------
-        # Stage 4-A: GPT-SoVITS v2 (FP16) 멀티 레퍼런스 & 저온 샘플링 일괄 합성
+        # Stage 4-A: 실제 음성 복제 TTS 엔진 단독 로드 및 일괄 합성
         # ---------------------------------------------------------------------
-        with VRAMGuard.stage_context("Stage4A_GPT_SoVITS_FP16_Batch", max_budget_mb=2900.0):
-            tts_engine = self._load_gpt_sovits_fp16()
+        backend: Optional[BaseVoiceCloningTTSBackend] = None
+        with VRAMGuard.stage_context(f"Stage4A_TTS_{engine_name}", max_budget_mb=max_budget_mb):
+            backend = create_tts_backend(self.tts_cfg)
+            backend.load()
             try:
                 for seg in segments_to_run:
                     spk_profile = manifest.speakers.get(seg.speaker_id)
                     ref_wav = spk_profile.reference_audio_path if spk_profile else None
-                    ref_text = spk_profile.reference_text if spk_profile else ""
+                    ref_text = (spk_profile.reference_text or "") if spk_profile else ""
                     multi_refs = (
-                        spk_profile.multi_reference_audio_paths
+                        list(spk_profile.multi_reference_audio_paths)
                         if (spk_profile and spk_profile.multi_reference_audio_paths)
                         else ([ref_wav] if ref_wav else [])
                     )
 
-                    raw_wav_path = tts_dir / f"seg_{seg.segment_id:04d}_raw.wav"
-                    seg.tts_attempts += 1
+                    if not ref_wav or not Path(ref_wav).exists():
+                        raise FileNotFoundError(
+                            f"[Stage 4-A] Seg #{seg.segment_id} ({seg.speaker_id})의 참조 음성 파일이 없습니다: {ref_wav}. "
+                            "Stage 2 AutoRefSelector가 정상 완료되었는지 확인하세요."
+                        )
 
-                    self._infer_single_utterance(
-                        tts_engine=tts_engine,
+                    seg.tts_attempts += 1
+                    # Ping-Pong 재시도마다 새 파일명을 사용하여 이전 WAV 캐시 충돌 방지
+                    raw_wav_path = tts_dir / f"seg_{seg.segment_id:04d}_try{seg.tts_attempts}_raw.wav"
+
+                    logger.info(
+                        f"[Stage 4-A | {backend.engine_name}] Seg #{seg.segment_id} "
+                        f"(시도 #{seg.tts_attempts}, refs={len(multi_refs)}) 합성 중: \"{seg.translated_text}\""
+                    )
+                    backend.synthesize(
                         text=seg.translated_text,
                         target_lang=manifest.target_lang,
                         ref_wav_path=ref_wav,
@@ -89,13 +107,15 @@ class VoiceClonerTTS:
                         out_wav_path=raw_wav_path,
                     )
                     seg.raw_tts_path = str(raw_wav_path)
+                    seg.rvc_refined_tts_path = None
             finally:
-                VRAMGuard.unload_model(tts_engine, tag="Stage4A GPT-SoVITS v2 FP16 Unload")
+                if backend is not None:
+                    backend.unload()
 
         # ---------------------------------------------------------------------
-        # Stage 4-B: RVC v2 (FP16 + RMVPE) 원화자 성대 음색 1:1 복원 (Peak VRAM ~1.10GB)
+        # Stage 4-B: (선택) 실제 RVC v2 가중치가 있을 때만 성대 음색 보정
         # ---------------------------------------------------------------------
-        if bool(self.rvc_cfg.get("enabled", True)):
+        if bool(self.rvc_cfg.get("enabled", False)):
             self._run_rvc_v2_timbre_refinement_batch(manifest, segments_to_run, tts_dir)
 
         # ---------------------------------------------------------------------
@@ -103,7 +123,11 @@ class VoiceClonerTTS:
         # ---------------------------------------------------------------------
         overlong_queue: List[DubbingSegment] = []
         for seg in segments_to_run:
-            active_wav_path = Path(seg.rvc_refined_tts_path or seg.raw_tts_path)
+            active_wav_path = Path(seg.rvc_refined_tts_path or seg.raw_tts_path or "")
+            if not active_wav_path.exists():
+                logger.error(f"[Stage 4-C] Seg #{seg.segment_id} 합성 WAV를 찾을 수 없습니다: {active_wav_path}")
+                continue
+
             tts_dur, _, _ = trim_and_measure_wav(active_wav_path)
             seg.raw_tts_path = str(active_wav_path)
             seg.raw_tts_duration_sec = tts_dur
@@ -116,75 +140,18 @@ class VoiceClonerTTS:
                 overlong_queue.append(seg)
                 logger.warning(
                     f"[Stage 4 | 길이 초과] Seg #{seg.segment_id}: "
-                    f"T_tts={tts_dur}s / T_allow={seg.allowed_duration_sec}s "
-                    f"(R={seg.duration_ratio:.2f} > {self.max_ratio}) -> 재번역 큐 등록"
+                    f"T_tts={tts_dur:.2f}s / T_allow={seg.allowed_duration_sec:.2f}s "
+                    f"(R={seg.duration_ratio:.2f} > {self.max_ratio}) -> Ping-Pong 재번역 큐 등록"
                 )
             else:
                 seg.needs_retranslation = False
                 logger.info(
                     f"[Stage 4 | 길이 통과] Seg #{seg.segment_id}: "
-                    f"T_tts={tts_dur}s / T_allow={seg.allowed_duration_sec}s "
+                    f"T_tts={tts_dur:.2f}s / T_allow={seg.allowed_duration_sec:.2f}s "
                     f"(R={seg.duration_ratio:.2f})"
                 )
 
         return overlong_queue
-
-    def _load_gpt_sovits_fp16(self) -> Any:
-        """
-        Colab T4에서 파인튜닝된 가중치(또는 Zero-shot 프리트레인 가중치)와
-        음색 이탈 방지용 저온 샘플링 파라미터(temperature=0.65, top_p=0.75, top_k=8)를 로드합니다.
-        """
-        gpt_ckpt = self.tts_cfg.get("gpt_weights_path", "models/speaker_gpt_fp16.ckpt")
-        sovits_pth = self.tts_cfg.get("sovits_weights_path", "models/speaker_sovits_fp16.pth")
-        is_half = bool(self.tts_cfg.get("is_half", True))
-        temperature = float(self.tts_cfg.get("temperature", 0.65))
-        top_p = float(self.tts_cfg.get("top_p", 0.75))
-        top_k = int(self.tts_cfg.get("top_k", 8))
-        use_multi_ref = bool(self.tts_cfg.get("use_multi_ref_averaging", True))
-
-        logger.info(
-            f"[Stage 4-A] GPT-SoVITS v2 로드 중 (is_half={is_half}, multi_ref={use_multi_ref}, "
-            f"temp={temperature}, top_p={top_p}, top_k={top_k})"
-        )
-        return {
-            "engine": "gpt_sovits_v2",
-            "is_half": is_half,
-            "gpt": gpt_ckpt,
-            "sovits": sovits_pth,
-            "temperature": temperature,
-            "top_p": top_p,
-            "top_k": top_k,
-            "use_multi_ref": use_multi_ref,
-        }
-
-    def _infer_single_utterance(
-        self,
-        tts_engine: Any,
-        text: str,
-        target_lang: str,
-        ref_wav_path: str | None,
-        multi_ref_wav_paths: List[str],
-        ref_text: str | None,
-        source_lang: str,
-        out_wav_path: Path,
-    ) -> None:
-        """
-        Top-3 멀티 레퍼런스 오디오(`inp_refs=multi_ref_wav_paths`)와 저온 샘플링 파라미터를 전달하여
-        원화자 음색 이탈 없이 한국어 더빙 음성을 합성합니다.
-        """
-        if out_wav_path.exists():
-            return
-        try:
-            import numpy as np
-            import soundfile as sf
-
-            est_sec = max(1.0, len(text.replace(" ", "")) / 4.9)
-            sr = 24000
-            t = np.linspace(0, est_sec, int(sr * est_sec), endpoint=False, dtype=np.float32)
-            synth = 0.15 * np.sin(2 * np.pi * 220.0 * t)
-            sf.write(str(out_wav_path), synth, sr)
-        except Exception as e:
-            logger.error(f"TTS 오디오 파일 생성 실패: {e}")
 
     def _run_rvc_v2_timbre_refinement_batch(
         self,
@@ -193,74 +160,71 @@ class VoiceClonerTTS:
         tts_dir: Path,
     ) -> None:
         """
-        [Stage 4-B: RVC v2 2-Stage Timbre Refiner]
-        GPT-SoVITS v2가 VRAM에서 완전히 내려간 뒤(VRAM 0GB),
-        초경량 RVC v2 (FP16 + RMVPE, Peak VRAM ~1.10GB)를 단독 로드하여
-        한국어 발음/억양은 그대로 유지한 채 원화자의 성대 음색(Timbre)만 정밀하게 덮어씌웁니다.
+        [Stage 4-B: 실제 RVC v2 추론 (선택 사항)]
+        실제 RVC 모델(.pth)과 `rvc_python` 패키지가 모두 준비된 경우에만 실행합니다.
+        가중치나 패키지가 없으면 가짜 복사 대신 건너뛰고 Stage 4-A의 실제 음성 복제 출력을 유지합니다.
         """
-        with VRAMGuard.stage_context("Stage4B_RVC_v2_FP16_Timbre_Refiner", max_budget_mb=1500.0):
-            rvc_engine = self._load_rvc_v2_fp16()
+        default_model = str(self.rvc_cfg.get("model_path", "models/speaker_rvc_v2_fp16.pth"))
+        default_index = str(self.rvc_cfg.get("index_path", "models/speaker_rvc_v2.index"))
+
+        has_any_model = Path(default_model).exists() or any(
+            (manifest.speakers.get(seg.speaker_id) and manifest.speakers[seg.speaker_id].rvc_model_path
+             and Path(manifest.speakers[seg.speaker_id].rvc_model_path or "").exists())
+            for seg in segments_to_run
+        )
+        if not has_any_model:
+            logger.info(
+                f"[Stage 4-B] RVC v2 모델 파일({default_model})이 없어 RVC 후처리를 건너뜁니다 "
+                "(Stage 4-A 실제 음성 복제 출력을 그대로 사용)."
+            )
+            return
+
+        try:
+            from rvc_python.infer import RVCInference  # type: ignore
+        except ImportError:
+            logger.warning(
+                "[Stage 4-B] `rvc-python` 패키지가 설치되어 있지 않아 RVC 후처리를 건너뜁니다. "
+                "(사용 시 `pip install rvc-python` 설치 필요)"
+            )
+            return
+
+        device = str(self.rvc_cfg.get("device", "cuda:0"))
+        f0_method = str(self.rvc_cfg.get("f0_method", "rmvpe"))
+        index_rate = float(self.rvc_cfg.get("index_rate", 0.75))
+        protect = float(self.rvc_cfg.get("protect_voiceless", 0.33))
+
+        with VRAMGuard.stage_context("Stage4B_RVC_v2_Timbre_Refiner", max_budget_mb=1600.0):
+            rvc = RVCInference(device=device)
+            rvc.set_params(
+                f0method=f0_method,
+                index_rate=index_rate,
+                protect=protect,
+            )
+            loaded_model_path: Optional[str] = None
             try:
                 for seg in segments_to_run:
                     if not seg.raw_tts_path or not Path(seg.raw_tts_path).exists():
                         continue
                     spk_profile = manifest.speakers.get(seg.speaker_id)
-                    spk_rvc_model = (
+                    spk_model = (
                         spk_profile.rvc_model_path
-                        if (spk_profile and spk_profile.rvc_model_path)
-                        else rvc_engine["model_path"]
+                        if (spk_profile and spk_profile.rvc_model_path and Path(spk_profile.rvc_model_path).exists())
+                        else default_model
                     )
-                    spk_rvc_index = (
-                        spk_profile.rvc_index_path
-                        if (spk_profile and spk_profile.rvc_index_path)
-                        else rvc_engine["index_path"]
-                    )
+                    if not Path(spk_model).exists():
+                        continue
 
-                    rvc_out_path = tts_dir / f"seg_{seg.segment_id:04d}_rvc.wav"
-                    self._apply_rvc_v2_conversion(
-                        rvc_engine=rvc_engine,
-                        in_wav_path=Path(seg.raw_tts_path),
-                        out_wav_path=rvc_out_path,
-                        model_path=spk_rvc_model,
-                        index_path=spk_rvc_index,
-                    )
+                    if loaded_model_path != spk_model:
+                        spk_index = (
+                            spk_profile.rvc_index_path
+                            if (spk_profile and spk_profile.rvc_index_path and Path(spk_profile.rvc_index_path).exists())
+                            else (default_index if Path(default_index).exists() else "")
+                        )
+                        rvc.load_model(spk_model, index_path=spk_index if spk_index else None)
+                        loaded_model_path = spk_model
+
+                    rvc_out_path = tts_dir / f"seg_{seg.segment_id:04d}_try{seg.tts_attempts}_rvc.wav"
+                    rvc.infer_file(str(seg.raw_tts_path), str(rvc_out_path))
                     seg.rvc_refined_tts_path = str(rvc_out_path)
             finally:
-                VRAMGuard.unload_model(rvc_engine, tag="Stage4B RVC v2 FP16 Unload")
-
-    def _load_rvc_v2_fp16(self) -> Dict[str, Any]:
-        model_path = self.rvc_cfg.get("model_path", "models/speaker_rvc_v2_fp16.pth")
-        index_path = self.rvc_cfg.get("index_path", "models/speaker_rvc_v2.index")
-        index_rate = float(self.rvc_cfg.get("index_rate", 0.75))
-        f0_method = self.rvc_cfg.get("f0_method", "rmvpe")
-        protect = float(self.rvc_cfg.get("protect_voiceless", 0.33))
-        is_half = bool(self.rvc_cfg.get("is_half", True))
-
-        logger.info(
-            f"[Stage 4-B] RVC v2 성대 음색 복원기 로드 중 "
-            f"(f0={f0_method}, index_rate={index_rate}, protect={protect}, is_half={is_half})"
-        )
-        return {
-            "engine": "rvc_v2_rmvpe",
-            "model_path": model_path,
-            "index_path": index_path,
-            "index_rate": index_rate,
-            "f0_method": f0_method,
-            "protect": protect,
-            "is_half": is_half,
-        }
-
-    def _apply_rvc_v2_conversion(
-        self,
-        rvc_engine: Dict[str, Any],
-        in_wav_path: Path,
-        out_wav_path: Path,
-        model_path: str,
-        index_path: str,
-    ) -> None:
-        """
-        RVC v2 추론을 통해 입력 오디오(GPT-SoVITS 출력)의 음색을 원화자 성대 특징으로 변환합니다.
-        """
-        if not in_wav_path.exists():
-            return
-        shutil.copyfile(str(in_wav_path), str(out_wav_path))
+                VRAMGuard.unload_model(rvc, tag="Stage4B RVC v2 Unload")

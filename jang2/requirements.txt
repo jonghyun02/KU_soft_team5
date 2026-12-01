@@ -4,8 +4,8 @@
 torch>=2.7.0
 torchaudio>=2.7.0,<2.9.0
 soundfile>=0.12.1
-sentencepiece>=0.2.0
+transformers>=4.46.0
+huggingface_hub>=0.26.0
 
-# 선택 의존성 (사전학습 Mimi 코덱 및 외부 정렬/WavLM 모델 사용 시):
-# transformers>=4.45.0
-# huggingface_hub>=0.24.0
+# 선택 의존성 (기존 ko_spm.model 기반 레거시 .pt 데이터를 Qwen2.5 토크나이저로 마이그레이션할 때만 필요):
+# sentencepiece>=0.2.0

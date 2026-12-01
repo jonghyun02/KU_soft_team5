@@ -1,6 +1,7 @@
 """
 4GB VRAM 환경을 위한 엄격한 GPU 메모리 생명주기 관리자 (VRAMGuard).
 각 Stage 또는 Batch Ping-Pong 스왑 시 모델을 CPU로 내리고 가비지 컬렉션 및 CUDA 캐시를 강제 초기화합니다.
+PyTorch 텐서 메모리뿐만 아니라 C++ CUDA 백엔드(CTranslate2, llama.cpp cuBLAS)의 실제 하드웨어 VRAM도 추적합니다.
 """
 
 from __future__ import annotations
@@ -21,18 +22,43 @@ except ImportError:
 class VRAMGuard:
     """단일 모델만 4GB VRAM을 점유하도록 보장하는 메모리 가드."""
 
+    _baseline_driver_mb: float | None = None
+
+    @classmethod
+    def _ensure_baseline(cls) -> float:
+        if cls._baseline_driver_mb is None and torch is not None and torch.cuda.is_available():
+            try:
+                torch.cuda.init()
+                free_mem, total_mem = torch.cuda.mem_get_info()
+                cls._baseline_driver_mb = max(0.0, (total_mem - free_mem) / (1024 ** 2))
+            except Exception:
+                cls._baseline_driver_mb = 0.0
+        return cls._baseline_driver_mb or 0.0
+
     @staticmethod
     def get_vram_usage_mb() -> dict[str, float]:
-        """현재 할당 및 예약된 GPU VRAM(MB)을 반환합니다."""
+        """현재 할당 및 예약된 GPU VRAM(MB)과 실제 하드웨어 사용량(MB)을 반환합니다."""
         if torch is None or not torch.cuda.is_available():
-            return {"allocated_mb": 0.0, "reserved_mb": 0.0, "free_mb": 0.0}
+            return {
+                "allocated_mb": 0.0,
+                "reserved_mb": 0.0,
+                "active_hw_mb": 0.0,
+                "hw_used_mb": 0.0,
+                "free_mb": 0.0,
+                "total_mb": 0.0,
+            }
 
+        base_mb = VRAMGuard._ensure_baseline()
         allocated = torch.cuda.memory_allocated() / (1024 ** 2)
         reserved = torch.cuda.memory_reserved() / (1024 ** 2)
         free_mem, total_mem = torch.cuda.mem_get_info()
+        hw_used = (total_mem - free_mem) / (1024 ** 2)
+        active_hw = max(allocated, max(0.0, hw_used - base_mb))
         return {
             "allocated_mb": round(allocated, 1),
             "reserved_mb": round(reserved, 1),
+            "active_hw_mb": round(active_hw, 1),
+            "hw_used_mb": round(hw_used, 1),
             "free_mb": round(free_mem / (1024 ** 2), 1),
             "total_mb": round(total_mem / (1024 ** 2), 1),
         }
@@ -41,8 +67,8 @@ class VRAMGuard:
     def log_vram(tag: str = "") -> None:
         stats = VRAMGuard.get_vram_usage_mb()
         logger.info(
-            f"[VRAMGuard | {tag}] Allocated: {stats['allocated_mb']} MB | "
-            f"Reserved: {stats['reserved_mb']} MB | Free: {stats.get('free_mb', 0.0)} MB"
+            f"[VRAMGuard | {tag}] Active: {stats['active_hw_mb']} MB "
+            f"(PyTorch: {stats['allocated_mb']} MB | Total HW: {stats['hw_used_mb']} / {stats['total_mb']} MB)"
         )
 
     @staticmethod
@@ -60,7 +86,9 @@ class VRAMGuard:
         for model in models:
             if model is not None:
                 try:
-                    if hasattr(model, "to"):
+                    if hasattr(model, "unload") and callable(model.unload):
+                        model.unload()
+                    elif hasattr(model, "to"):
                         model.to("cpu")
                 except Exception:
                     pass
@@ -76,9 +104,9 @@ class VRAMGuard:
             yield
         finally:
             stats = VRAMGuard.get_vram_usage_mb()
-            if stats["allocated_mb"] > max_budget_mb:
+            if stats["active_hw_mb"] > max_budget_mb:
                 logger.warning(
                     f"[VRAM Warning] {stage_name} exceeded budget: "
-                    f"{stats['allocated_mb']} MB > {max_budget_mb} MB"
+                    f"{stats['active_hw_mb']} MB > {max_budget_mb} MB"
                 )
             VRAMGuard.clear_vram(tag=f"Post-{stage_name}")

@@ -29,10 +29,10 @@ class RMSNormFP32(nn.Module):
 
 
 class RotaryEmbedding(nn.Module):
-    """스트리밍 KV 캐시 오프셋을 지원하는 회전 위치 임베딩(RoPE) 모듈입니다."""
+    """스트리밍 KV 캐시 오프셋을 지원하는 HuggingFace LLM(NeoX rotate-half) 규격 RoPE 모듈입니다."""
 
-    def __init__(self, head_dim: int, max_period: float = 10000.0):
-        """어텐션 헤드 차원(짝수)에 대한 주파수 버퍼를 생성합니다."""
+    def __init__(self, head_dim: int, max_period: float = 1000000.0):
+        """어텐션 헤드 차원(짝수)에 대한 주파수 버퍼를 초기화합니다."""
         super().__init__()
         if head_dim % 2 != 0:
             raise ValueError(f"head_dim은 짝수여야 합니다: {head_dim}")
@@ -45,7 +45,7 @@ class RotaryEmbedding(nn.Module):
     def apply_rotary(
         self, q: torch.Tensor, k: torch.Tensor, offset: int = 0
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """쿼리(Q)와 키(K) 텐서에 위치 오프셋이 반영된 회전 변환을 적용합니다."""
+        """쿼리(Q)와 키(K) 텐서에 위치 오프셋이 반영된 rotate-half 회전 변환을 적용합니다."""
         seq_len = q.shape[2]
         positions = torch.arange(
             offset, offset + seq_len, device=q.device, dtype=torch.float32
@@ -53,14 +53,14 @@ class RotaryEmbedding(nn.Module):
         angles = torch.outer(positions, self.freqs)
         cos = torch.cos(angles)[None, None, :, :]
         sin = torch.sin(angles)[None, None, :, :]
+        half = q.shape[-1] // 2
 
         def _rotate(x: torch.Tensor) -> torch.Tensor:
-            """짝수·홀수 채널 쌍에 2차원 평면 회전을 적용합니다."""
             x_f = x.float()
-            x1 = x_f[..., 0::2]
-            x2 = x_f[..., 1::2]
-            out = torch.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
-            return out.flatten(-2).to(dtype=x.dtype)
+            x1 = x_f[..., :half]
+            x2 = x_f[..., half:]
+            out = torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
+            return out.to(dtype=x.dtype)
 
         return _rotate(q), _rotate(k)
 
@@ -182,13 +182,17 @@ class StepIndexedLinear(nn.Module):
     """Depformer 코드북 스텝 스케줄에 따라 가중치를 공유하거나 분리 적용하는 선형 레이어입니다."""
 
     def __init__(
-        self, in_features: int, out_features: int, schedule: Optional[list[int]] = None
+        self,
+        in_features: int,
+        out_features: int,
+        schedule: Optional[list[int]] = None,
+        bias: bool = False,
     ):
         """스케줄에서 요구하는 고유 가중치 개수만큼 선형 모듈 리스트를 생성합니다."""
         super().__init__()
         self.schedule, self._runs, num_weights = _init_step_schedule(schedule)
         self.linears = nn.ModuleList(
-            [nn.Linear(in_features, out_features, bias=False) for _ in range(num_weights)]
+            [nn.Linear(in_features, out_features, bias=bias) for _ in range(num_weights)]
         )
 
     def forward(
@@ -232,7 +236,7 @@ class LayerKVCache:
 
 
 class StreamingTransformerBlock(nn.Module):
-    """슬라이딩 윈도우 인과 어텐션, RoPE, KV 캐시 및 스텝 스케줄 가중치를 통합 지원하는 트랜스포머 블록입니다."""
+    """슬라이딩 윈도우 인과 어텐션, GQA, QK-Norm, RoPE, KV 캐시 및 스텝 스케줄 가중치를 통합 지원하는 트랜스포머 블록입니다."""
 
     def __init__(
         self,
@@ -244,23 +248,57 @@ class StreamingTransformerBlock(nn.Module):
         max_context: Optional[int] = None,
         step_schedule: Optional[list[int]] = None,
         norm_eps: float = 1e-5,
+        num_kv_heads: Optional[int] = None,
+        head_dim: Optional[int] = None,
+        qkv_bias: bool = False,
+        qk_norm: bool = False,
     ):
-        """어텐션 투영층, RoPE, 정규화층 및 SwiGLU FFN을 초기화합니다."""
+        """어텐션 투영층(MHA/GQA), QK-Norm, RoPE, 정규화층 및 SwiGLU FFN을 초기화합니다."""
         super().__init__()
-        if dim % num_heads != 0:
-            raise ValueError(f"dim({dim})이 num_heads({num_heads})로 나누어떨어지지 않습니다.")
+        kv_heads = num_heads if num_kv_heads is None else int(num_kv_heads)
+        if kv_heads < 1 or num_heads % kv_heads != 0:
+            raise ValueError(
+                f"num_heads({num_heads})가 num_kv_heads({kv_heads})로 나누어떨어지지 않습니다."
+            )
+        if head_dim is None:
+            if dim % num_heads != 0:
+                raise ValueError(
+                    f"head_dim 미지정 시 dim({dim})이 num_heads({num_heads})로 나누어떨어지지 않습니다."
+                )
+            resolved_head_dim = dim // num_heads
+        else:
+            resolved_head_dim = int(head_dim)
         if max_context is not None and max_context < 1:
             raise ValueError(f"max_context({max_context})는 1 이상이어야 합니다.")
+
         self.dim = dim
         self.num_heads = num_heads
-        self.head_dim = dim // num_heads
+        self.num_kv_heads = kv_heads
+        self.num_kv_groups = num_heads // kv_heads
+        self.head_dim = resolved_head_dim
+        self.q_out_dim = self.num_heads * self.head_dim
+        self.kv_out_dim = self.num_kv_heads * self.head_dim
         self.max_context = max_context
 
         self.norm1 = RMSNormFP32(dim, eps=norm_eps)
-        self.q_proj = StepIndexedLinear(dim, dim, schedule=step_schedule)
-        self.k_proj = StepIndexedLinear(dim, dim, schedule=step_schedule)
-        self.v_proj = StepIndexedLinear(dim, dim, schedule=step_schedule)
-        self.o_proj = StepIndexedLinear(dim, dim, schedule=step_schedule)
+        self.q_proj = StepIndexedLinear(
+            dim, self.q_out_dim, schedule=step_schedule, bias=qkv_bias
+        )
+        self.k_proj = StepIndexedLinear(
+            dim, self.kv_out_dim, schedule=step_schedule, bias=qkv_bias
+        )
+        self.v_proj = StepIndexedLinear(
+            dim, self.kv_out_dim, schedule=step_schedule, bias=qkv_bias
+        )
+        self.o_proj = StepIndexedLinear(
+            self.q_out_dim, dim, schedule=step_schedule, bias=False
+        )
+        self.q_norm: Optional[RMSNormFP32] = (
+            RMSNormFP32(self.head_dim, eps=norm_eps) if qk_norm else None
+        )
+        self.k_norm: Optional[RMSNormFP32] = (
+            RMSNormFP32(self.head_dim, eps=norm_eps) if qk_norm else None
+        )
         self.rope = (
             RotaryEmbedding(self.head_dim, max_period=rope_max_period)
             if use_rope
@@ -276,25 +314,28 @@ class StreamingTransformerBlock(nn.Module):
         kv_cache: Optional[LayerKVCache] = None,
         step_idx: Optional[int] = None,
     ) -> torch.Tensor:
-        """인과 마스크 및 KV 캐시를 갱신하며 멀티헤드 셀프 어텐션과 FFN 연산을 수행합니다."""
+        """인과 마스크 및 KV 캐시를 갱신하며 멀티헤드/GQA 셀프 어텐션과 FFN 연산을 수행합니다."""
         bsz, seq_len, _ = x.shape
         h_in = self.norm1(x)
 
-        q = (
-            self.q_proj(h_in, step_idx=step_idx)
-            .view(bsz, seq_len, self.num_heads, self.head_dim)
-            .transpose(1, 2)
+        q = self.q_proj(h_in, step_idx=step_idx).view(
+            bsz, seq_len, self.num_heads, self.head_dim
         )
-        k = (
-            self.k_proj(h_in, step_idx=step_idx)
-            .view(bsz, seq_len, self.num_heads, self.head_dim)
-            .transpose(1, 2)
+        k = self.k_proj(h_in, step_idx=step_idx).view(
+            bsz, seq_len, self.num_kv_heads, self.head_dim
         )
-        v = (
-            self.v_proj(h_in, step_idx=step_idx)
-            .view(bsz, seq_len, self.num_heads, self.head_dim)
-            .transpose(1, 2)
+        v = self.v_proj(h_in, step_idx=step_idx).view(
+            bsz, seq_len, self.num_kv_heads, self.head_dim
         )
+
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+        if self.k_norm is not None:
+            k = self.k_norm(k)
+
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
 
         offset = kv_cache.offset if kv_cache is not None else 0
         if self.rope is not None:
@@ -341,10 +382,16 @@ class StreamingTransformerBlock(nn.Module):
                 attn_mask = causal
                 use_is_causal = False
 
+        if self.num_kv_groups > 1:
+            k_attn = k_full.repeat_interleave(self.num_kv_groups, dim=1)
+            v_attn = v_full.repeat_interleave(self.num_kv_groups, dim=1)
+        else:
+            k_attn, v_attn = k_full, v_full
+
         attn_out = F.scaled_dot_product_attention(
-            q, k_full, v_full, attn_mask=attn_mask, is_causal=use_is_causal
+            q, k_attn, v_attn, attn_mask=attn_mask, is_causal=use_is_causal
         )
-        attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, self.dim)
+        attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, self.q_out_dim)
         x = x + self.o_proj(attn_out, step_idx=step_idx)
         x = x + self.ffn(self.norm2(x), step_idx=step_idx)
         return x
@@ -364,6 +411,10 @@ class StreamingTransformerStack(nn.Module):
         max_context: Optional[int] = None,
         step_schedule: Optional[list[int]] = None,
         norm_eps: float = 1e-5,
+        num_kv_heads: Optional[int] = None,
+        head_dim: Optional[int] = None,
+        qkv_bias: bool = False,
+        qk_norm: bool = False,
     ):
         """지정된 층수만큼 트랜스포머 블록을 초기화합니다."""
         super().__init__()
@@ -378,6 +429,10 @@ class StreamingTransformerStack(nn.Module):
                     max_context=max_context,
                     step_schedule=step_schedule,
                     norm_eps=norm_eps,
+                    num_kv_heads=num_kv_heads,
+                    head_dim=head_dim,
+                    qkv_bias=qkv_bias,
+                    qk_norm=qk_norm,
                 )
                 for _ in range(num_layers)
             ]

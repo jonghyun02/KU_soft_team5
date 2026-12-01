@@ -1,4 +1,4 @@
-"""EDarch 코어 신경망·SentencePiece 토크나이저 자체 검증 및 토크나이저 단독 학습 실행 스크립트."""
+"""EDarch 통합 아키텍처(Whisper + Qwen2.5 + Depformer) 및 사전학습 이식 자체 검증 스크립트."""
 
 from __future__ import annotations
 
@@ -9,10 +9,9 @@ from libs.env import ensure_venv_and_reexec
 
 
 def main() -> None:
-    """가상환경을 준비한 뒤 하위 명령어에 따라 토크나이저 학습·검증 또는 신경망 통합 검증을 실행합니다."""
+    """가상환경을 준비한 뒤 통합 신경망 무결성 및 선택적 사전학습 HF 백본 이식을 검증합니다."""
     parser = build_verify_parser()
     args = parser.parse_args()
-    cmd = args.cmd or "all"
 
     ensure_venv_and_reexec(
         script_path=Path(__file__),
@@ -23,30 +22,15 @@ def main() -> None:
         no_venv=args.no_venv,
     )
 
-    if cmd == "train-tokenizer":
-        from libs.tokenizer import train_spm_tokenizer_from_cli
+    from libs.streaming import run_bottom_up_verification
 
-        train_spm_tokenizer_from_cli(
-            input_path=args.input,
-            output_path=args.output,
-            vocab_size=args.vocab_size,
-            model_type=args.model_type,
-            character_coverage=args.character_coverage,
-            byte_fallback=not args.no_byte_fallback,
-            use_mt_fallback=args.use_mt_fallback,
-        )
-        return
-
-    if cmd in ("all", "tokenizer"):
-        from libs.tokenizer import run_tokenizer_self_test
-
-        run_tokenizer_self_test()
-
-    if cmd in ("all", "model"):
-        from libs.streaming import run_bottom_up_verification
-
-        preset = getattr(args, "preset", "1b")
-        run_bottom_up_verification(preset=preset)
+    run_bottom_up_verification(
+        num_codebooks=args.num_codebooks,
+        verify_pretrained=args.verify_pretrained,
+        llm_backbone=args.llm_backbone,
+        src_audio_encoder=args.src_audio_encoder,
+        init_mimi_codebooks=args.init_mimi_codebooks,
+    )
 
 
 if __name__ == "__main__":

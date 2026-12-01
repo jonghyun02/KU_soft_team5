@@ -9,7 +9,9 @@ from pathlib import Path
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 import torch
+import torch.nn.functional as F
 
+from libs.audio_encoder import WHISPER_MEL_FRAMES_PER_EDARCH_FRAME
 from libs.config import EDarchConfig
 from libs.model import EDarchModel
 from libs.streaming import EDarchStreamingGenerator
@@ -18,11 +20,11 @@ from libs.training import list_preprocessed_pt_files, load_and_validate_pt_item
 
 @dataclass
 class GRPOPromptSample:
-    """단일 소스 오디오 프롬프트와 발화 경계 메타데이터 및 정답 토큰을 담는 데이터클래스입니다."""
+    """단일 영어 Whisper Mel 프롬프트와 발화 경계 메타데이터 및 정답 한국어 토큰을 담는 데이터클래스입니다."""
 
     name: str
-    src_codes: torch.Tensor
-    silence_code: torch.Tensor
+    src_mel: torch.Tensor
+    src_len: int
     ref_tokens: List[int]
     src_start_frames: List[int]
     src_end_frames: List[int]
@@ -35,6 +37,7 @@ class RolloutBatch:
     """단일 프롬프트에 대해 병렬 샘플링된 G개 스트리밍 통역 궤적 묶음 데이터클래스입니다."""
 
     rollout_codes: torch.Tensor
+    rollout_src_mel: torch.Tensor
     pred_token_lists: List[List[int]]
     pred_token_frames: List[List[int]]
     eos_reached: List[bool]
@@ -43,12 +46,11 @@ class RolloutBatch:
 
 
 def _infer_source_span(
-    en_codes: torch.Tensor,
+    total_t: int,
     raw_item: dict[str, Any],
     crop_src_frames: int,
 ) -> Tuple[List[int], List[int], int]:
-    """메타데이터 또는 무음 꼬리 역추적을 통해 영어 원문 발화의 시작·종료 프레임 구간을 결정합니다."""
-    total_t = int(en_codes.shape[1])
+    """메타데이터(`src_start_frames`, `src_end_frames`) 또는 전체 길이에서 영어 원문 발화 구간을 결정합니다."""
     raw_starts = raw_item.get("src_start_frames")
     raw_ends = raw_item.get("src_end_frames")
 
@@ -77,18 +79,12 @@ def _infer_source_span(
         if clipped_ends:
             return clipped_starts, clipped_ends, max(1, src_len)
 
-    tail_sem = int(en_codes[0, -1].item())
-    active_end = total_t
-    while active_end > 1 and int(en_codes[0, active_end - 1].item()) == tail_sem:
-        active_end -= 1
-    if active_end <= 1:
-        active_end = max(1, min(total_t, int(total_t * 0.6)))
-    src_len = max(1, min(crop_src_frames, active_end))
+    src_len = max(1, min(crop_src_frames, total_t))
     return [0], [src_len], src_len
 
 
 class GRPOPromptDataset:
-    """전처리된 `.pt` 파일들에서 GRPO 롤아웃용 소스 오디오 코드와 정답 토큰 그룹을 추출하는 데이터셋입니다."""
+    """전처리된 `.pt` 파일들에서 GRPO 롤아웃용 영어 Whisper `src_mel`과 정답 토큰 그룹을 추출하는 데이터셋입니다."""
 
     def __init__(
         self,
@@ -121,7 +117,7 @@ class GRPOPromptDataset:
         return len(self.files)
 
     def __getitem__(self, idx: int) -> GRPOPromptSample:
-        """지정된 인덱스의 `.pt` 샘플에서 소스 오디오 스트림과 정답 한국어 토큰 시퀀스를 반환합니다."""
+        """지정된 인덱스의 `.pt` 샘플에서 영어 Whisper `src_mel`과 정답 한국어 토큰 시퀀스를 반환합니다."""
         path = self.files[idx]
         item, codes, raw_sim_bin = load_and_validate_pt_item(
             path=path,
@@ -130,16 +126,28 @@ class GRPOPromptDataset:
             num_speaker_sim_bins=self.cfg.num_speaker_sim_bins,
             validate_ranges=False,
         )
-        q = self.cfg.dep_q
+        raw_mel = item.get("src_mel")
+        if not isinstance(raw_mel, torch.Tensor) or raw_mel.ndim != 2:
+            raise ValueError(
+                f"GRPO 롤아웃에는 `.pt` 내부 `src_mel` 텐서가 필요합니다: {path.name} "
+                "(기존 데이터는 `reencode_pt_tokenizer.py --add-whisper-mel`로 변환해 주세요.)"
+            )
+        if int(raw_mel.shape[0]) != self.cfg.src_audio_num_mels:
+            raise ValueError(
+                f"src_mel 채널 수 불일치 ({path.name}): 기대 {self.cfg.src_audio_num_mels}, 실제 {raw_mel.shape[0]}"
+            )
 
         text_stream = codes[0]
-        en_codes = codes[1 + q : 1 + 2 * q]
-        silence_code = en_codes[:, -1:].clone()
-
+        total_t = int(codes.shape[1])
         src_starts, src_ends, src_len = _infer_source_span(
-            en_codes, item, crop_src_frames=self.crop_src_frames
+            total_t=total_t, raw_item=item, crop_src_frames=self.crop_src_frames
         )
-        src_codes = en_codes[:, :src_len].contiguous()
+
+        need_mel = src_len * WHISPER_MEL_FRAMES_PER_EDARCH_FRAME
+        mel_cut = raw_mel.float()[:, :need_mel]
+        if mel_cut.shape[1] < need_mel:
+            mel_cut = F.pad(mel_cut, (0, need_mel - mel_cut.shape[1]))
+        src_mel = mel_cut.contiguous()
 
         raw_groups = item.get("ref_token_groups")
         if isinstance(raw_groups, list) and raw_groups:
@@ -164,11 +172,10 @@ class GRPOPromptDataset:
             ref_groups = [ref_tokens] if ref_tokens else [[]]
 
         sim_bin = max(0, min(self.cfg.num_speaker_sim_bins - 1, raw_sim_bin))
-
         return GRPOPromptSample(
             name=path.name,
-            src_codes=src_codes,
-            silence_code=silence_code,
+            src_mel=src_mel,
+            src_len=src_len,
             ref_tokens=ref_tokens,
             src_start_frames=src_starts,
             src_end_frames=src_ends,
@@ -289,11 +296,16 @@ def rollout_group_trajectories(
     use_amp: bool,
     amp_dtype: torch.dtype,
 ) -> RolloutBatch:
-    """단일 소스 프롬프트에 대해 G개의 독립적인 스트리밍 동시통역 궤적을 배치 병렬로 생성합니다."""
+    """단일 영어 Mel 프롬프트에 대해 G개의 독립적인 스트리밍 동시통역 궤적을 배치 병렬로 생성합니다."""
     cfg = model.cfg
-    src_len = int(prompt.src_codes.shape[1])
-    src_batch = prompt.src_codes.unsqueeze(0).expand(group_size, -1, -1).to(device)
-    sil_batch = prompt.silence_code.unsqueeze(0).expand(group_size, -1, -1).to(device)
+    src_len = max(1, int(prompt.src_len))
+    src_mel_batch = prompt.src_mel.unsqueeze(0).expand(group_size, -1, -1).to(device)
+    sil_mel_batch = torch.full(
+        (group_size, cfg.src_audio_num_mels, WHISPER_MEL_FRAMES_PER_EDARCH_FRAME),
+        -1.0,
+        dtype=torch.float32,
+        device=device,
+    )
 
     max_allowed_total = max(src_len + 2, cfg.context_frames)
     max_tail_frames = min(
@@ -315,32 +327,44 @@ def rollout_group_trajectories(
             sim_bin=prompt.sim_bin,
         )
 
-        fed_src_list: List[torch.Tensor] = []
+        fed_mel_list: List[torch.Tensor] = []
         emitted_text_list: List[torch.Tensor] = []
         emitted_audio_list: List[torch.Tensor] = []
         eos_frame_idx = [-1] * group_size
+        chunk_f = max(1, cfg.src_audio_chunk_frames)
 
         with torch.no_grad():
-            for t in range(src_len):
-                chunk = src_batch[:, :, t : t + 1]
-                fed_src_list.append(chunk)
+            for t in range(0, src_len, chunk_f):
+                t_end = min(src_len, t + chunk_f)
+                mel_chunk = src_mel_batch[
+                    :,
+                    :,
+                    t * WHISPER_MEL_FRAMES_PER_EDARCH_FRAME : t_end * WHISPER_MEL_FRAMES_PER_EDARCH_FRAME,
+                ]
+                for i in range(t_end - t):
+                    fed_mel_list.append(
+                        mel_chunk[
+                            :,
+                            :,
+                            i * WHISPER_MEL_FRAMES_PER_EDARCH_FRAME : (i + 1) * WHISPER_MEL_FRAMES_PER_EDARCH_FRAME,
+                        ]
+                    )
                 with torch.amp.autocast(
                     device_type=device.type, dtype=amp_dtype, enabled=use_amp
                 ):
-                    step_out = streamer.step(chunk, suppress_eos=True)
-                if step_out is not None:
-                    t_tok, a_tok = step_out
+                    step_outs = streamer.step_chunk(mel_chunk, suppress_eos=True)
+                for t_tok, a_tok in step_outs:
                     emitted_text_list.append(t_tok.unsqueeze(1))
                     emitted_audio_list.append(a_tok)
 
             for _ in range(max_tail_frames):
                 if all(idx >= 0 for idx in eos_frame_idx):
                     break
-                fed_src_list.append(sil_batch)
+                fed_mel_list.append(sil_mel_batch)
                 with torch.amp.autocast(
                     device_type=device.type, dtype=amp_dtype, enabled=use_amp
                 ):
-                    step_out = streamer.step(sil_batch, suppress_eos=False)
+                    step_out = streamer.step(sil_mel_batch, suppress_eos=False)
                 if step_out is not None:
                     t_tok, a_tok = step_out
                     cur_f = len(emitted_text_list)
@@ -350,11 +374,11 @@ def rollout_group_trajectories(
                         if eos_frame_idx[g] < 0 and int(t_tok[g, 0].item()) == cfg.text_eos_id:
                             eos_frame_idx[g] = cur_f
 
-            while len(emitted_text_list) < len(fed_src_list):
+            while len(emitted_text_list) < len(fed_mel_list):
                 with torch.amp.autocast(
                     device_type=device.type, dtype=amp_dtype, enabled=use_amp
                 ):
-                    step_out = streamer.step(sil_batch, suppress_eos=False)
+                    step_out = streamer.step(sil_mel_batch, suppress_eos=False)
                 if step_out is None:
                     break
                 t_tok, a_tok = step_out
@@ -365,12 +389,11 @@ def rollout_group_trajectories(
                     if eos_frame_idx[g] < 0 and int(t_tok[g, 0].item()) == cfg.text_eos_id:
                         eos_frame_idx[g] = cur_f
 
-        total_roll_t = min(len(emitted_text_list), len(fed_src_list), cfg.context_frames)
+        total_roll_t = min(len(emitted_text_list), len(fed_mel_list), cfg.context_frames)
         pred_text = torch.cat(emitted_text_list[:total_roll_t], dim=-1)
         pred_audio = torch.cat(emitted_audio_list[:total_roll_t], dim=-1)
-        fed_src = torch.cat(fed_src_list[:total_roll_t], dim=-1)
-
-        rollout_codes = torch.cat([pred_text, pred_audio, fed_src], dim=1)
+        rollout_src_mel = torch.cat(fed_mel_list[:total_roll_t], dim=-1)
+        rollout_codes = torch.cat([pred_text, pred_audio], dim=1)
 
         pred_token_lists: List[List[int]] = []
         pred_token_frames: List[List[int]] = []
@@ -403,6 +426,7 @@ def rollout_group_trajectories(
 
         return RolloutBatch(
             rollout_codes=rollout_codes,
+            rollout_src_mel=rollout_src_mel,
             pred_token_lists=pred_token_lists,
             pred_token_frames=pred_token_frames,
             eos_reached=eos_reached_flags,
@@ -428,11 +452,7 @@ def evaluate_rollout_group_rewards(
     """번역 정확도(BLEU), 지연시간(LAAL), 조기 추측 억제 및 반복 도배 억제 페널티를 결합하여 우위를 산출합니다."""
     group_size = len(rollout.pred_token_lists)
     src_onset = prompt.src_start_frames[0] if prompt.src_start_frames else 0
-    src_end = (
-        prompt.src_end_frames[-1]
-        if prompt.src_end_frames
-        else int(prompt.src_codes.shape[1])
-    )
+    src_end = prompt.src_end_frames[-1] if prompt.src_end_frames else prompt.src_len
     rollout_horizon = int(rollout.rollout_codes.shape[2])
     ref_text_str = (
         sp_decode_fn(prompt.ref_tokens)
