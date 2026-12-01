@@ -176,18 +176,27 @@ class _LLMBackendHandle:
 
 class IsochronousTranslator:
     """
-    7B/8B 한-영 특화 모델(EXAONE-3.5-7.8B / Qwen2.5-7B) 지원, 학습-추론 프롬프트 자동 정합,
-    스마트 초안 보존, 오염 후보 필터링 및 Zero-VRAM PS-TTS v3.0 리랭커를 결합한 고품질 영-한 더빙 번역기.
+    `colab_t4_train_llm.ipynb`로 파인튜닝한 영-한 더빙 LLM(GGUF / LoRA)을 최우선 로드하고,
+    학습-추론 프롬프트 자동 정합, 스마트 초안 보존, 오염 후보 필터링 및
+    Zero-VRAM PS-TTS v3.0 리랭커를 결합한 고품질 영-한 더빙 번역기.
     """
 
     def __init__(self, config: Dict[str, Any]) -> None:
         self.cfg = config.get("stage3_translator", {})
         self.model_path = str(
-            self.cfg.get("model_path", "models/qwen2.5-3b-en2ko-dubbing.Q4_K_M.gguf") or ""
+            self.cfg.get("model_path", "models/qwen2.5-7b-en2ko-dubbing-v3.Q4_K_M.gguf") or ""
         )
-        self.fallback_7b_path = str(
-            self.cfg.get("fallback_7b_model_path", "models/EXAONE-3.5-7.8B-Instruct-Q4_K_M.gguf") or ""
+        self.fallback_trained_gguf_paths: List[str] = list(
+            self.cfg.get(
+                "fallback_trained_gguf_paths",
+                [
+                    "models/qwen2.5-3b-en2ko-dubbing-v3.Q4_K_M.gguf",
+                    "models/qwen2.5-3b-en2ko-dubbing.Q4_K_M.gguf",
+                ],
+            )
+            or []
         )
+        self.fallback_7b_path = str(self.cfg.get("fallback_7b_model_path", "") or "")
         self.auto_download_7b_gguf = bool(self.cfg.get("auto_download_7b_gguf", False))
         self.hf_7b_gguf_repo = str(
             self.cfg.get("hf_7b_gguf_repo", "LGAI-EXAONE/EXAONE-3.5-7.8B-Instruct-GGUF")
@@ -195,8 +204,8 @@ class IsochronousTranslator:
         self.hf_7b_gguf_file = str(
             self.cfg.get("hf_7b_gguf_file", "EXAONE-3.5-7.8B-Instruct-Q4_K_M.gguf")
         )
-        self.lora_dir = str(self.cfg.get("lora_dir", "") or "")
-        self.use_lora = bool(self.cfg.get("use_lora", False))
+        self.lora_dir = str(self.cfg.get("lora_dir", "models") or "")
+        self.use_lora = bool(self.cfg.get("use_lora", True))
         self.base_hf_model_id = str(
             self.cfg.get("base_hf_model_id", "Qwen/Qwen2.5-7B-Instruct")
         )
@@ -241,7 +250,7 @@ class IsochronousTranslator:
 
             target_path.parent.mkdir(parents=True, exist_ok=True)
             logger.info(
-                f"[Stage 3] 고성능 7B/8B 한-영 번역 모델 자동 다운로드 중: "
+                f"[Stage 3] 폴백 7B/8B 한-영 번역 모델 자동 다운로드 중: "
                 f"{self.hf_7b_gguf_repo}/{self.hf_7b_gguf_file} -> {target_path.parent}"
             )
             downloaded = hf_hub_download(
@@ -251,58 +260,105 @@ class IsochronousTranslator:
             )
             return Path(downloaded)
         except Exception as e:
-            logger.warning(f"[Stage 3] 7B/8B GGUF 자동 다운로드 실패 (로컬 모델로 폴백): {e}")
+            logger.warning(f"[Stage 3] 폴백 GGUF 자동 다운로드 실패: {e}")
             return None
+
+    @staticmethod
+    def _classify_gguf(p: Path, layers_for_7b: int, default_layers: int) -> tuple[Path, int, bool]:
+        name_lower = p.name.lower()
+        is_7b = any(tag in name_lower for tag in ("7b", "8b", "exaone"))
+        is_legacy_3b = "3b" in name_lower and "dubbing" in name_lower and "v3" not in name_lower
+        return p, (layers_for_7b if is_7b else default_layers), is_legacy_3b
 
     def _resolve_model_and_layers(self) -> tuple[Optional[Path], int, bool]:
         """
-        우선순위:
-          1) 7B/8B 한-영 고성능 GGUF (EXAONE-3.5-7.8B / Qwen2.5-7B)
-          2) auto_download_7b_gguf=True 인 경우 Hugging Face에서 7B/8B GGUF 자동 다운로드
-          3) model_path에 지정된 GGUF (예: 3B 파인튜닝 모델)
-
-        Returns:
-            (gguf_path, n_gpu_layers, is_legacy_1step_3b)
+        `colab_t4_train_llm.ipynb`로 직접 파인튜닝한 모델을 최우선으로 탐색합니다.
+        탐색 우선순위:
+          1) `model_path`에 명시된 파인튜닝 GGUF (예: qwen2.5-7b-en2ko-dubbing-v3.Q4_K_M.gguf)
+          2) `models/` 내 v3 파인튜닝 GGUF (`*en2ko-dubbing-v3*.gguf`, 7B 우선 -> 3B)
+          3) `fallback_trained_gguf_paths` (구형 3B 파인튜닝 GGUF 포함, 자동 1-Step 프롬프트 매칭)
+          4) `fallback_7b_model_path` 또는 (옵션 활성화 시) 자동 다운로드 폴백 모델
         """
         total_vram_mb = self._get_total_vram_mb()
         # 8GB 이상(예: Colab T4 15GB)에서는 7B/8B Q4_K_M(~4.8GB)도 전 레이어(-1) GPU 오프로딩
         layers_for_7b = -1 if total_vram_mb >= 7500.0 else self.partial_gpu_layers_for_7b
 
-        # 1) 명시된 7B/8B 경로 또는 models/ 폴더 내 EXAONE/7B/8B GGUF 탐색
-        cand_7b_paths: List[Path] = []
-        if self.fallback_7b_path:
-            cand_7b_paths.append(Path(self.fallback_7b_path))
-        models_dir = Path("models")
-        if models_dir.exists():
-            for pat in ("*EXAONE*.gguf", "*exaone*.gguf", "*7b*.gguf", "*7B*.gguf", "*8b*.gguf", "*8B*.gguf"):
-                cand_7b_paths.extend(models_dir.glob(pat))
-
-        for p in cand_7b_paths:
-            if p.exists() and p.is_file() and p.stat().st_size > 100 * 1024 * 1024:
-                return p, layers_for_7b, False
-
-        # 2) 자동 다운로드 옵션 활성화 시 7B/8B GGUF 다운로드
-        downloaded = self._maybe_auto_download_7b_gguf()
-        if downloaded is not None and downloaded.exists():
-            return downloaded, layers_for_7b, False
-
-        # 3) 기본 model_path 확인
+        # 1) 명시된 파인튜닝 model_path 우선 확인
         if self.model_path and Path(self.model_path).exists():
             p = Path(self.model_path)
-            name_lower = p.name.lower()
-            is_7b = any(tag in name_lower for tag in ("7b", "8b", "exaone"))
-            is_legacy_3b = ("3b" in name_lower and "dubbing" in name_lower and "v3" not in name_lower)
-            return p, (layers_for_7b if is_7b else self.n_gpu_layers), is_legacy_3b
+            if p.is_file() and p.stat().st_size > 100 * 1024 * 1024:
+                return self._classify_gguf(p, layers_for_7b, self.n_gpu_layers)
+
+        # 2) models/ 디렉토리 내 v3 파인튜닝 GGUF 자동 탐색 (7B 우선 -> 3B)
+        models_dir = Path("models")
+        if models_dir.exists():
+            for pat in ("*7b*en2ko*v3*.gguf", "*en2ko*v3*.gguf", "*en2ko*dubbing*.gguf"):
+                matches = sorted(models_dir.glob(pat))
+                for p in matches:
+                    if p.is_file() and p.stat().st_size > 100 * 1024 * 1024:
+                        return self._classify_gguf(p, layers_for_7b, self.n_gpu_layers)
+
+        # 3) 설정된 폴백 파인튜닝 GGUF 목록 확인
+        for cand_str in self.fallback_trained_gguf_paths:
+            if not cand_str:
+                continue
+            p = Path(cand_str)
+            if p.exists() and p.is_file() and p.stat().st_size > 100 * 1024 * 1024:
+                return self._classify_gguf(p, layers_for_7b, self.n_gpu_layers)
+
+        # 4) 외부 7B/8B 폴백 GGUF 확인 (파인튜닝 모델이 없을 때만)
+        if self.fallback_7b_path and Path(self.fallback_7b_path).exists():
+            p = Path(self.fallback_7b_path)
+            if p.is_file() and p.stat().st_size > 100 * 1024 * 1024:
+                return self._classify_gguf(p, layers_for_7b, self.n_gpu_layers)
+
+        downloaded = self._maybe_auto_download_7b_gguf()
+        if downloaded is not None and downloaded.exists():
+            return self._classify_gguf(downloaded, layers_for_7b, self.n_gpu_layers)
 
         return None, self.n_gpu_layers, False
 
     def _resolve_lora_dir(self) -> Optional[Path]:
-        if not self.use_lora or not self.lora_dir:
+        """`colab_t4_train_llm.ipynb`에서 저장한 LoRA 어댑터 폴더를 탐색합니다 (v3 우선)."""
+        if not self.use_lora:
             return None
-        cand = Path(self.lora_dir)
-        if (cand / "adapter_config.json").exists():
-            return cand
+        search_roots: List[Path] = []
+        if self.lora_dir:
+            search_roots.append(Path(self.lora_dir))
+        models_dir = Path("models")
+        if models_dir.exists():
+            search_roots.extend(sorted(models_dir.glob("*en2ko*v3*lora*")))
+            search_roots.extend(sorted(models_dir.glob("*en2ko*lora*")))
+            search_roots.append(models_dir)
+
+        for cand in search_roots:
+            if (cand / "adapter_config.json").exists():
+                return cand
         return None
+
+    def _infer_base_model_from_lora(self, lora_path: Path) -> tuple[str, bool]:
+        """
+        LoRA `adapter_config.json`의 `base_model_name_or_path`를 읽어
+        학습 당시 베이스 모델(7B vs 3B)과 레거시 1-Step 여부를 정확히 판별합니다.
+        """
+        base_id = self.base_hf_model_id
+        is_legacy_3b = False
+        cfg_file = lora_path / "adapter_config.json"
+        try:
+            meta = json.loads(cfg_file.read_text(encoding="utf-8"))
+            raw_base = str(meta.get("base_model_name_or_path", "") or "").strip()
+            if raw_base:
+                # unsloth bnb-4bit 프리트레인 ID는 표준 HF Instruct 모델 ID로도 안전하게 매핑
+                if "qwen2.5-7b-instruct" in raw_base.lower():
+                    base_id = "Qwen/Qwen2.5-7B-Instruct"
+                elif "qwen2.5-3b-instruct" in raw_base.lower():
+                    base_id = "Qwen/Qwen2.5-3B-Instruct"
+                    is_legacy_3b = "v3" not in str(lora_path).lower()
+                else:
+                    base_id = raw_base
+        except Exception:
+            pass
+        return base_id, is_legacy_3b
 
     def _llama_cuda_supported(self) -> bool:
         if llama_cpp is None or Llama is None:
@@ -370,9 +426,13 @@ class IsochronousTranslator:
                 label = gguf_path.name
                 legacy_flag = is_legacy_3b
             else:
+                resolved_base_id = self.base_hf_model_id
+                legacy_flag = False
+                if lora_path is not None:
+                    resolved_base_id, legacy_flag = self._infer_base_model_from_lora(lora_path)
                 logger.info(
-                    f"[Stage 3 | PyTorch CUDA] {self.base_hf_model_id} (4-bit NF4) 로드 중"
-                    + (f" + LoRA({lora_path}) 결합" if lora_path else "")
+                    f"[Stage 3 | PyTorch CUDA] {resolved_base_id} (4-bit NF4) 로드 중"
+                    + (f" + 학습 LoRA({lora_path}) 결합 (legacy_1step={legacy_flag})" if lora_path else "")
                 )
                 bnb_config = BitsAndBytesConfig(
                     load_in_4bit=True,
@@ -380,21 +440,19 @@ class IsochronousTranslator:
                     bnb_4bit_compute_dtype=torch.float16,
                 )
                 tokenizer = AutoTokenizer.from_pretrained(
-                    str(lora_path) if lora_path else self.base_hf_model_id,
+                    str(lora_path) if lora_path else resolved_base_id,
                     trust_remote_code=True,
                 )
                 model = AutoModelForCausalLM.from_pretrained(
-                    self.base_hf_model_id,
+                    resolved_base_id,
                     quantization_config=bnb_config if device.type == "cuda" else None,
                     device_map={"": str(device)} if device.type == "cuda" else None,
                     trust_remote_code=True,
                 )
-                legacy_flag = False
                 if lora_path is not None:
                     from peft import PeftModel
                     model = PeftModel.from_pretrained(model, str(lora_path)).to(device)
-                    legacy_flag = "3b" in self.base_hf_model_id.lower()
-                label = self.base_hf_model_id
+                label = f"{resolved_base_id}+LoRA" if lora_path else resolved_base_id
 
             model.eval()
             VRAMGuard.log_vram("Stage3 PyTorch CUDA LLM Loaded")

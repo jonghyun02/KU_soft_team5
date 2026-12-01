@@ -65,22 +65,25 @@ stage2_stt_and_ref:
 stage3_translator:
   direction: "en_to_ko"
   engine: "llama_cpp_gguf"
-  # [v3.0 번역 고도화] 한-영 번역 품질이 압도적인 7B/8B Instruct 모델(EXAONE-3.5-7.8B / Qwen2.5-7B)을 우선 사용합니다.
-  # - 로컬 4GB VRAM GPU: 앞 22개 레이어(~2.5GB)만 VRAM에 올리고 나머지는 시스템 RAM 오프로딩
-  # - Colab T4(15GB) / 8GB+ GPU: VRAM 크기를 자동 감지하여 전 레이어(-1) 100% GPU 가속
-  fallback_7b_model_path: "models/EXAONE-3.5-7.8B-Instruct-Q4_K_M.gguf"
-  auto_download_7b_gguf: true        # 7B/8B GGUF가 로컬에 없으면 Hugging Face에서 자동 다운로드 (오프라인 시 false)
-  hf_7b_gguf_repo: "LGAI-EXAONE/EXAONE-3.5-7.8B-Instruct-GGUF"
-  hf_7b_gguf_file: "EXAONE-3.5-7.8B-Instruct-Q4_K_M.gguf"
-  # 7B 모델 다운로드 불가/오프라인 환경에서만 3B GGUF로 폴백 (구형 1-Step 3B 모델 감지 시 학습 프롬프트 자동 매칭)
-  model_path: "models/qwen2.5-3b-en2ko-dubbing.Q4_K_M.gguf"
+  # [ipynb 파인튜닝 LLM 최우선 로드]
+  # `notebooks/colab_t4_train_llm.ipynb`에서 학습/추출한 GGUF(또는 LoRA) 가중치를 최우선 사용합니다.
+  # - 7B v3 학습 모델: 로컬 4GB GPU는 n_gpu_layers=22 부분 오프로딩(~2.5GB), Colab T4(15GB)는 전 레이어(-1) 자동 적용
+  # - 3B 학습 모델: 전 레이어(-1) GPU 로드 (구형 1-Step 3B 모델 감지 시 학습 포맷 자동 매칭)
+  model_path: "models/qwen2.5-7b-en2ko-dubbing-v3.Q4_K_M.gguf"
+  fallback_trained_gguf_paths:
+    - "models/qwen2.5-3b-en2ko-dubbing-v3.Q4_K_M.gguf"
+    - "models/qwen2.5-3b-en2ko-dubbing.Q4_K_M.gguf"
+  # 파인튜닝 GGUF 대신 LoRA 어댑터(adapter_config.json)만 있을 때 PyTorch CUDA 4-bit NF4 + LoRA 자동 결합
+  use_lora: true
+  lora_dir: "models"
   base_hf_model_id: "Qwen/Qwen2.5-7B-Instruct"
-  use_lora: false                    # 구형 1-Step 3B LoRA 비활성화 (v3 멀티태스크 학습 LoRA 사용 시 true)
-  lora_dir: ""
+  # 외부 미학습 폴백 모델은 학습 모델이 아예 없을 때만 사용 (기본 자동 다운로드 비활성화)
+  fallback_7b_model_path: ""
+  auto_download_7b_gguf: false
   n_gpu_layers: -1
   partial_gpu_layers_for_7b: 22
   n_ctx: 2048
-  # 프롬프트 모드: "auto" (7B/8B는 2-Step 체인, 구형 1-Step 3B는 학습 포맷 자동 매칭) | "two_step" | "legacy_1step"
+  # 프롬프트 모드: "auto" (v3 학습 모델은 2-Step 체인, 구형 1-Step 3B 모델은 학습 포맷 자동 매칭)
   prompt_style: "auto"
   two_step_translation_chain: true
   skip_step2_if_draft_fits: true     # Step 1 문맥 초안이 이미 목표 길이(0.82x~1.15x) 이내면 불필요한 패러프레이징 생략
@@ -96,12 +99,14 @@ stage3_translator:
 
 stage4_tts_and_sync:
   tts:
-    # 지원 엔진: "gpt_sovits_v2" (4GB VRAM 권장, 멀티레퍼런스 지원) | "cosyvoice2" (Colab T4/8GB+ 최상급) | "xtts_v2" (pip 단독 4GB) | "chatterbox_multilingual"
+    # [ipynb 파인튜닝 GPT-SoVITS v2 최우선 로드]
+    # `notebooks/colab_t4_train_tts.ipynb`에서 학습/추출한 v2 가중치(speaker_v2_*.pth / .ckpt)를 최우선 사용합니다.
+    # (아직 학습 가중치 파일이 없는 경우에만 공식 v2 프리트레인 Zero-shot으로 안전 폴백)
     engine: "gpt_sovits_v2"
     prompt_lang: "en"
     text_lang: "ko"
     device: "cuda"
-    is_half: true                    # FP16 추론 필수 (GPT-SoVITS v2 Peak ~2.5GB, XTTS-v2 Peak ~2.1GB)
+    is_half: true                    # FP16 추론 필수 (GPT-SoVITS v2 Peak ~1.6~2.5GB)
     vram_budget_mb: 3200
     speed_factor: 1.0
     # --- [1] GPT-SoVITS v2 설정 (공식 api_v2.py 또는 in-process TTS_infer_pack) ---
@@ -110,10 +115,8 @@ stage4_tts_and_sync:
     repo_dir: "third_party/GPT-SoVITS"
     auto_spawn_api_server: false     # true 설정 시 Stage 4-A 동안만 api_v2.py 자동 기동 후 종료하여 VRAM 회수
     tts_infer_yaml: "GPT_SoVITS/configs/tts_infer.yaml"
-    # 비워두면 공식 GPT-SoVITS v2 프리트레인 가중치(gsv-v2final-pretrained, 한국어 정식 지원)를 사용합니다.
-    # 주의: 구형 v1 가중치(s2G488k.pth / 2kh-longer)는 한국어 품질이 매우 낮으므로 사용하지 마세요.
-    gpt_weights_path: ""
-    sovits_weights_path: ""
+    gpt_weights_path: "models/speaker_v2_gpt_fp16.ckpt"
+    sovits_weights_path: "models/speaker_v2_sovits_fp16.pth"
     text_split_method: "cut5"
     # 원화자 음색 이탈 방지용 저온(Low-Temperature) 샘플링 파라미터
     temperature: 0.65

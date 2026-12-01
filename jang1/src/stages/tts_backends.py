@@ -223,11 +223,102 @@ class GPTSoVITSv2Backend(BaseVoiceCloningTTSBackend):
             f"GPT-SoVITS api_v2.py 서버가 {self.api_startup_timeout_sec}초 내에 응답하지 않았습니다."
         )
 
+    def _resolve_trained_v2_weight(self, configured_path: str, kind: str) -> Optional[str]:
+        """
+        `colab_t4_train_tts.ipynb`에서 학습한 GPT-SoVITS v2 가중치를 최우선 탐색합니다.
+        - kind == "gpt": `speaker_v2_gpt_fp16.ckpt` 등 `*v2*gpt*.ckpt`
+        - kind == "sovits": `speaker_v2_sovits_fp16.pth` 등 `*v2*sovits*.pth`
+        """
+        direct = self._resolve_optional_weight(configured_path)
+        if direct and not self._is_incompatible_v1_weight(direct):
+            return direct
+        if direct:
+            logger.warning(
+                f"[GPT-SoVITS v2] 지정된 가중치({direct})가 구형 v1 형식으로 판별되어 건너뜁니다. "
+                "`colab_t4_train_tts.ipynb` v3.0으로 학습한 v2 가중치(speaker_v2_*.pth / .ckpt)를 사용하세요."
+            )
+
+        models_dir = Path("models")
+        if models_dir.exists():
+            patterns = ("*v2*gpt*.ckpt", "*gpt*v2*.ckpt") if kind == "gpt" else ("*v2*sovits*.pth", "*sovits*v2*.pth")
+            for pat in patterns:
+                matches = sorted(models_dir.glob(pat))
+                for m in matches:
+                    if m.is_file() and m.stat().st_size > 10 * 1024 * 1024:
+                        cand = str(m.resolve())
+                        if not self._is_incompatible_v1_weight(cand):
+                            return cand
+        return None
+
+    @staticmethod
+    def _is_incompatible_v1_weight(path_str: str) -> bool:
+        """파일명 또는 체크포인트 메타데이터로 구형 v1 가중치(한국어 미지원/v2 비호환) 여부를 검사합니다."""
+        lower = Path(path_str).name.lower()
+        if "s2g488k" in lower or "2kh-longer" in lower:
+            return True
+        if lower in ("speaker_sovits_fp16.pth", "speaker_gpt_fp16.ckpt"):
+            # 기존 v1 의사 학습 노트북 산출물 이름 -> 실제 메타데이터 확인
+            try:
+                import torch
+
+                ckpt = torch.load(path_str, map_location="cpu", weights_only=False)
+                if isinstance(ckpt, dict):
+                    cfg_blk = ckpt.get("config", {})
+                    if isinstance(cfg_blk, dict):
+                        model_blk = cfg_blk.get("model", {})
+                        if isinstance(model_blk, dict) and str(model_blk.get("version", "")).lower() == "v2":
+                            return False
+                    # v2 SoVITS는 enc_p.text_embedding.weight 등 v2 심볼 수(732)를 가지며 v1은 322
+                    w_dict = ckpt.get("weight") or ckpt.get("state_dict") or {}
+                    if isinstance(w_dict, dict):
+                        emb = w_dict.get("enc_p.text_embedding.weight")
+                        if emb is not None and hasattr(emb, "shape") and emb.shape[0] < 500:
+                            return True
+                        t_emb = w_dict.get("model.ar_text_embedding.word_embeddings.weight")
+                        if t_emb is not None and hasattr(t_emb, "shape") and t_emb.shape[0] < 500:
+                            return True
+            except Exception:
+                return True
+        return False
+
+    def _ensure_gsv_sys_path_and_sv_weights(self) -> None:
+        """
+        최신 RVC-Boss/GPT-SoVITS의 내부 상대 import(`eres2net`, `feature_extractor`, `module`, `sv.py`)와
+        ERes2NetV2 화자 검증 가중치(`sv/pretrained_eres2netv2w24s4ep4.ckpt`)를 자동 보정합니다.
+        """
+        repo_abs = self.repo_dir.resolve()
+        gsv_pkg = repo_abs / "GPT_SoVITS"
+        for p in (
+            gsv_pkg / "eres2net",
+            gsv_pkg / "feature_extractor",
+            gsv_pkg / "module",
+            gsv_pkg,
+            repo_abs,
+        ):
+            p_str = str(p)
+            if p.exists() and p_str not in sys.path:
+                sys.path.insert(0, p_str)
+
+        sv_ckpt = gsv_pkg / "pretrained_models" / "sv" / "pretrained_eres2netv2w24s4ep4.ckpt"
+        if not sv_ckpt.exists():
+            try:
+                from huggingface_hub import hf_hub_download
+
+                sv_ckpt.parent.mkdir(parents=True, exist_ok=True)
+                logger.info("[Stage 4-A | GPT-SoVITS v2] ERes2NetV2 화자 검증 가중치 자동 다운로드 중...")
+                hf_hub_download(
+                    repo_id="lj1995/GPT-SoVITS",
+                    filename="sv/pretrained_eres2netv2w24s4ep4.ckpt",
+                    local_dir=str(gsv_pkg / "pretrained_models"),
+                )
+            except Exception as e:
+                logger.warning(f"[GPT-SoVITS v2] sv 가중치 자동 다운로드 생략: {e}")
+
     def _configure_api_weights(self) -> None:
         import requests
 
-        gpt_w = self._resolve_optional_weight(self.gpt_weights_path)
-        sovits_w = self._resolve_optional_weight(self.sovits_weights_path)
+        gpt_w = self._resolve_trained_v2_weight(self.gpt_weights_path, kind="gpt")
+        sovits_w = self._resolve_trained_v2_weight(self.sovits_weights_path, kind="sovits")
         self._warn_if_v1_weight(gpt_w)
         self._warn_if_v1_weight(sovits_w)
 
@@ -238,7 +329,7 @@ class GPTSoVITSv2Backend(BaseVoiceCloningTTSBackend):
                 timeout=30.0,
             )
             if r.status_code == 200:
-                logger.info(f"[GPT-SoVITS v2 API] GPT 가중치 전환 완료: {gpt_w}")
+                logger.info(f"[GPT-SoVITS v2 API] 학습 GPT 가중치 전환 완료: {gpt_w}")
             else:
                 logger.warning(f"[GPT-SoVITS v2 API] GPT 가중치 전환 실패({r.status_code}): {r.text[:200]}")
 
@@ -249,7 +340,7 @@ class GPTSoVITSv2Backend(BaseVoiceCloningTTSBackend):
                 timeout=30.0,
             )
             if r.status_code == 200:
-                logger.info(f"[GPT-SoVITS v2 API] SoVITS 가중치 전환 완료: {sovits_w}")
+                logger.info(f"[GPT-SoVITS v2 API] 학습 SoVITS 가중치 전환 완료: {sovits_w}")
             else:
                 logger.warning(f"[GPT-SoVITS v2 API] SoVITS 가중치 전환 실패({r.status_code}): {r.text[:200]}")
 
@@ -263,11 +354,8 @@ class GPTSoVITSv2Backend(BaseVoiceCloningTTSBackend):
                 "  C) configs/inference_4gb_vram.yaml에서 `engine: xtts_v2` 또는 `engine: cosyvoice2` / `chatterbox_multilingual`로 전환"
             )
 
+        self._ensure_gsv_sys_path_and_sv_weights()
         repo_abs = str(self.repo_dir.resolve())
-        gsv_pkg = str((self.repo_dir / "GPT_SoVITS").resolve())
-        for p in (repo_abs, gsv_pkg):
-            if p not in sys.path:
-                sys.path.insert(0, p)
 
         # GPT-SoVITS 내부 상대 경로(pretrained_models 등) 호환을 위해 cwd 임시 전환
         orig_cwd = os.getcwd()
@@ -286,12 +374,11 @@ class GPTSoVITSv2Backend(BaseVoiceCloningTTSBackend):
             default_v2_gpt = v2_pre_dir / "s1bert25hz-5kh-longer-epoch=12-step=369668.ckpt"
             default_v2_sovits = v2_pre_dir / "s2G2333k.pth"
 
-            gpt_w = self._resolve_optional_weight(self.gpt_weights_path) or (
-                str(default_v2_gpt.resolve()) if default_v2_gpt.exists() else None
-            )
-            sovits_w = self._resolve_optional_weight(self.sovits_weights_path) or (
-                str(default_v2_sovits.resolve()) if default_v2_sovits.exists() else None
-            )
+            trained_gpt = self._resolve_trained_v2_weight(self.gpt_weights_path, kind="gpt")
+            trained_sovits = self._resolve_trained_v2_weight(self.sovits_weights_path, kind="sovits")
+
+            gpt_w = trained_gpt or (str(default_v2_gpt.resolve()) if default_v2_gpt.exists() else None)
+            sovits_w = trained_sovits or (str(default_v2_sovits.resolve()) if default_v2_sovits.exists() else None)
             self._warn_if_v1_weight(gpt_w)
             self._warn_if_v1_weight(sovits_w)
 
@@ -304,16 +391,16 @@ class GPTSoVITSv2Backend(BaseVoiceCloningTTSBackend):
             if sovits_w:
                 tts_config.vits_weights_path = sovits_w
 
+            weight_source_tag = (
+                "ipynb 파인튜닝 v2 가중치" if (trained_gpt or trained_sovits) else "공식 v2 프리트레인 Zero-shot"
+            )
             logger.info(
-                f"[Stage 4-A | GPT-SoVITS v2 In-Process] 로드 중 "
+                f"[Stage 4-A | GPT-SoVITS v2 In-Process | {weight_source_tag}] 로드 중 "
                 f"(device={self.device}, is_half={self.is_half}, version=v2, "
                 f"gpt={tts_config.t2s_weights_path}, sovits={tts_config.vits_weights_path})"
             )
+            # TTS(tts_config) 내부에서 t2s/vits 가중치를 1회 로드하므로 중복 init_* 호출 제거
             self._tts_pipeline = TTS(tts_config)
-            if gpt_w and hasattr(self._tts_pipeline, "init_t2s_weights"):
-                self._tts_pipeline.init_t2s_weights(gpt_w)
-            if sovits_w and hasattr(self._tts_pipeline, "init_vits_weights"):
-                self._tts_pipeline.init_vits_weights(sovits_w)
         finally:
             os.chdir(orig_cwd)
 

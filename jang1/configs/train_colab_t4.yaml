@@ -17,11 +17,11 @@ hardware_profile:
 # ----------------------------------------------------------------------------
 llm_finetuning:
   framework: "unsloth_qlora"
-  base_model: "unsloth/Qwen2.5-3B-Instruct-bnb-4bit"
+  base_model: "unsloth/Qwen2.5-7B-Instruct-bnb-4bit"
   verified_datasets:
     primary_ted_talks: "msarmi9/korean-english-multitarget-ted-talks-task"
     secondary_kovost: "Bingsu/ko_en_translation"
-    sample_size: 8000
+    sample_size: 12000
     eval_split_ratio: 0.05           # 5% 검증 세트로 Best Eval Loss 체크포인트 자동 선택
     korean_syllables_per_sec: 4.9
   max_seq_length: 2048
@@ -30,7 +30,7 @@ llm_finetuning:
   lora_config:
     r: 16
     lora_alpha: 32
-    lora_dropout: 0.0
+    lora_dropout: 0.05
     bias: "none"
     use_gradient_checkpointing: "unsloth"
     target_modules:
@@ -72,11 +72,11 @@ llm_finetuning:
     save_total_limit: 2
     load_best_model_at_end: true
     metric_for_best_model: "eval_loss"
-    lora_save_dir: "saved_models/qwen2.5-3b-en2ko-lora"
+    lora_save_dir: "saved_models/qwen2.5-7b-en2ko-dubbing-v3-lora"
     gguf_export:
       enabled: true
       quantization_method: "q4_k_m"
-      output_filename: "models/qwen2.5-3b-en2ko-dubbing.Q4_K_M.gguf"
+      output_filename: "models/qwen2.5-7b-en2ko-dubbing-v3.Q4_K_M.gguf"
     google_drive_backup_dir: "/content/drive/MyDrive/AI_Auto_Dubbing_Models"
 
 # ----------------------------------------------------------------------------
@@ -127,6 +127,6 @@ tts_finetuning:
     strip_optimizer_states: true
     convert_weights_to_fp16: true
     verify_load_after_save: true
-    sovits_output_path: "models/speaker_sovits_fp16.pth"
-    gpt_output_path: "models/speaker_gpt_fp16.ckpt"
+    sovits_output_path: "models/speaker_v2_sovits_fp16.pth"
+    gpt_output_path: "models/speaker_v2_gpt_fp16.ckpt"
     google_drive_backup_dir: "/content/drive/MyDrive/AI_Auto_Dubbing_Models"
