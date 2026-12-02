@@ -1,0 +1,1982 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EDarch 영-한 실시간 스트리밍 동시통역 시스템 — 전체 코드베이스 심층 기술 보고서</title>
+  <style>
+    :root {
+      --bg-primary: #0b0f19;
+      --bg-secondary: #111827;
+      --bg-card: #161f33;
+      --bg-card-alt: #1c2740;
+      --border: #2a3655;
+      --text-primary: #f1f5f9;
+      --text-secondary: #cbd5e1;
+      --text-muted: #94a3b8;
+      --accent-blue: #38bdf8;
+      --accent-indigo: #818cf8;
+      --accent-emerald: #34d399;
+      --accent-amber: #fbbf24;
+      --accent-rose: #fb7185;
+      --accent-purple: #c084fc;
+      --code-bg: #090d16;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      font-family: 'Pretendard', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans KR', sans-serif;
+      background-color: var(--bg-primary);
+      color: var(--text-primary);
+      line-height: 1.68;
+      display: flex;
+      min-height: 100vh;
+    }
+
+    /* Sidebar Navigation */
+    aside.sidebar {
+      width: 300px;
+      background-color: var(--bg-secondary);
+      border-right: 1px solid var(--border);
+      position: fixed;
+      top: 0;
+      left: 0;
+      bottom: 0;
+      overflow-y: auto;
+      padding: 24px 18px;
+      z-index: 100;
+    }
+
+    .brand {
+      padding-bottom: 18px;
+      margin-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand h1 {
+      font-size: 1.2rem;
+      font-weight: 800;
+      color: var(--accent-blue);
+      letter-spacing: -0.02em;
+    }
+
+    .brand p {
+      font-size: 0.8rem;
+      color: var(--text-muted);
+      margin-top: 4px;
+    }
+
+    .nav-group {
+      margin-bottom: 18px;
+    }
+
+    .nav-group-title {
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--text-muted);
+      font-weight: 700;
+      margin-bottom: 8px;
+      padding-left: 8px;
+    }
+
+    .nav-list {
+      list-style: none;
+    }
+
+    .nav-list li {
+      margin-bottom: 3px;
+    }
+
+    .nav-list a {
+      display: block;
+      padding: 6px 10px;
+      border-radius: 6px;
+      color: var(--text-secondary);
+      text-decoration: none;
+      font-size: 0.84rem;
+      transition: all 0.15s ease;
+    }
+
+    .nav-list a:hover {
+      background-color: var(--bg-card-alt);
+      color: var(--accent-blue);
+    }
+
+    .nav-list a code {
+      font-family: 'JetBrains Mono', Consolas, monospace;
+      font-size: 0.79rem;
+      color: var(--accent-emerald);
+    }
+
+    /* Main Content */
+    main.content {
+      margin-left: 300px;
+      flex: 1;
+      max-width: 1320px;
+      padding: 40px 48px 80px;
+    }
+
+    header.hero {
+      background: linear-gradient(135deg, #162238 0%, #1e1b4b 100%);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 36px 40px;
+      margin-bottom: 36px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+    }
+
+    header.hero .badge-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+
+    .badge {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+    }
+
+    .badge-blue { background: rgba(56, 189, 248, 0.15); color: var(--accent-blue); border: 1px solid rgba(56, 189, 248, 0.35); }
+    .badge-indigo { background: rgba(129, 140, 248, 0.15); color: var(--accent-indigo); border: 1px solid rgba(129, 140, 248, 0.35); }
+    .badge-emerald { background: rgba(52, 211, 153, 0.15); color: var(--accent-emerald); border: 1px solid rgba(52, 211, 153, 0.35); }
+    .badge-amber { background: rgba(251, 191, 36, 0.15); color: var(--accent-amber); border: 1px solid rgba(251, 191, 36, 0.35); }
+    .badge-rose { background: rgba(251, 113, 133, 0.15); color: var(--accent-rose); border: 1px solid rgba(251, 113, 133, 0.35); }
+    .badge-purple { background: rgba(192, 132, 252, 0.15); color: var(--accent-purple); border: 1px solid rgba(192, 132, 252, 0.35); }
+
+    header.hero h1 {
+      font-size: 2.05rem;
+      font-weight: 800;
+      margin-bottom: 12px;
+      letter-spacing: -0.02em;
+    }
+
+    header.hero p {
+      color: var(--text-secondary);
+      font-size: 1rem;
+    }
+
+    section.report-section {
+      margin-bottom: 52px;
+    }
+
+    h2.section-title {
+      font-size: 1.55rem;
+      font-weight: 800;
+      color: var(--text-primary);
+      padding-bottom: 12px;
+      margin-bottom: 22px;
+      border-bottom: 2px solid var(--border);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    h3.subsection-title {
+      font-size: 1.2rem;
+      font-weight: 700;
+      color: var(--accent-blue);
+      margin: 26px 0 14px;
+    }
+
+    p {
+      margin-bottom: 12px;
+      color: var(--text-secondary);
+    }
+
+    /* Cards & Grids */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 20px;
+      margin-bottom: 20px;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 18px;
+      margin-bottom: 20px;
+    }
+
+    .card {
+      background-color: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 22px 24px;
+      margin-bottom: 20px;
+    }
+
+    .card h4 {
+      font-size: 1.05rem;
+      font-weight: 700;
+      color: var(--text-primary);
+      margin-bottom: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .module-card {
+      background-color: var(--bg-card);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--accent-blue);
+      border-radius: 12px;
+      padding: 26px 28px;
+      margin-bottom: 26px;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2);
+    }
+
+    .module-card.runner { border-left-color: var(--accent-amber); }
+    .module-card.boot { border-left-color: var(--accent-emerald); }
+    .module-card.core { border-left-color: var(--accent-indigo); }
+    .module-card.prep { border-left-color: var(--accent-purple); }
+    .module-card.train { border-left-color: var(--accent-rose); }
+
+    .module-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 14px;
+      margin-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .module-header h3 {
+      font-family: 'JetBrains Mono', Consolas, monospace;
+      font-size: 1.22rem;
+      color: var(--text-primary);
+    }
+
+    .meta-row {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 12px;
+      background-color: var(--bg-secondary);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 16px;
+      margin-bottom: 18px;
+      font-size: 0.85rem;
+    }
+
+    .meta-item strong {
+      color: var(--accent-blue);
+      display: block;
+      font-size: 0.76rem;
+      text-transform: uppercase;
+      margin-bottom: 2px;
+    }
+
+    /* Tables */
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 14px 0 20px;
+      font-size: 0.88rem;
+      background-color: var(--bg-secondary);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+
+    th, td {
+      padding: 11px 14px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    th {
+      background-color: var(--bg-card-alt);
+      color: var(--text-primary);
+      font-weight: 700;
+      white-space: nowrap;
+    }
+
+    td {
+      color: var(--text-secondary);
+    }
+
+    tr:last-child td {
+      border-bottom: none;
+    }
+
+    /* Code & Pre */
+    code {
+      font-family: 'JetBrains Mono', Consolas, 'Courier New', monospace;
+      font-size: 0.84em;
+      background-color: rgba(255, 255, 255, 0.07);
+      color: var(--accent-emerald);
+      padding: 2px 6px;
+      border-radius: 4px;
+    }
+
+    pre {
+      background-color: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px 18px;
+      overflow-x: auto;
+      font-family: 'JetBrains Mono', Consolas, monospace;
+      font-size: 0.82rem;
+      line-height: 1.55;
+      color: #e2e8f0;
+      margin: 12px 0 18px;
+    }
+
+    pre code {
+      background: none;
+      padding: 0;
+      color: inherit;
+    }
+
+    ul, ol {
+      padding-left: 22px;
+      margin-bottom: 14px;
+      color: var(--text-secondary);
+    }
+
+    li {
+      margin-bottom: 6px;
+    }
+
+    .flow-diagram {
+      background-color: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px 24px;
+      margin: 16px 0 24px;
+    }
+
+    .step-box {
+      display: flex;
+      gap: 16px;
+      padding: 14px 16px;
+      background-color: var(--bg-card-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      margin-bottom: 12px;
+    }
+
+    .step-num {
+      width: 32px;
+      height: 32px;
+      border-radius: 50%;
+      background-color: var(--accent-blue);
+      color: #0b0f19;
+      font-weight: 800;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      font-size: 0.9rem;
+    }
+
+    .step-body h5 {
+      font-size: 0.98rem;
+      color: var(--text-primary);
+      margin-bottom: 4px;
+    }
+
+    .step-body p {
+      font-size: 0.87rem;
+      margin-bottom: 0;
+    }
+
+    .formula-box {
+      background-color: rgba(56, 189, 248, 0.07);
+      border-left: 3px solid var(--accent-blue);
+      padding: 12px 16px;
+      border-radius: 0 8px 8px 0;
+      margin: 12px 0;
+      font-family: 'JetBrains Mono', Consolas, monospace;
+      font-size: 0.85rem;
+      color: var(--text-primary);
+    }
+
+    @media (max-width: 1100px) {
+      aside.sidebar { display: none; }
+      main.content { margin-left: 0; padding: 24px; }
+      .grid-2, .grid-3 { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Sidebar Navigation -->
+  <aside class="sidebar">
+    <div class="brand">
+      <h1>EDarch Architecture</h1>
+      <p>영-한 실시간 스트리밍 동시통역<br/>코드베이스 분석 보고서 (21개 파일)</p>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-title">종합 개요 &amp; 아키텍처</div>
+      <ul class="nav-list">
+        <li><a href="#sec-overview">1. 시스템 개요 및 텐서 규격</a></li>
+        <li><a href="#sec-techniques">2. 핵심 알고리즘 및 엔지니어링 기법</a></li>
+        <li><a href="#sec-xref">3. 전체 모듈 상호 참조 매트릭스</a></li>
+        <li><a href="#sec-workflows">4. End-to-End 프로세스 흐름</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-title">루트 실행 진입점 (5개)</div>
+      <ul class="nav-list">
+        <li><a href="#mod-preprocess"><code>preprocess_datasets.py</code></a></li>
+        <li><a href="#mod-train"><code>train.py</code></a></li>
+        <li><a href="#mod-train-grpo"><code>train_grpo.py</code></a></li>
+        <li><a href="#mod-run"><code>run.py</code></a></li>
+        <li><a href="#mod-verify"><code>verify.py</code></a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-title">패키지·부트스트랩·설정 (4개)</div>
+      <ul class="nav-list">
+        <li><a href="#mod-init"><code>libs/__init__.py</code></a></li>
+        <li><a href="#mod-env"><code>libs/env.py</code></a></li>
+        <li><a href="#mod-cli"><code>libs/cli.py</code></a></li>
+        <li><a href="#mod-config"><code>libs/config.py</code></a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-title">코어 신경망·코덱·최적화 (4개)</div>
+      <ul class="nav-list">
+        <li><a href="#mod-layers"><code>libs/layers.py</code></a></li>
+        <li><a href="#mod-codec"><code>libs/codec.py</code></a></li>
+        <li><a href="#mod-model"><code>libs/model.py</code></a></li>
+        <li><a href="#mod-optim"><code>libs/optim.py</code></a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-title">토크나이저·정렬·전처리 (5개)</div>
+      <ul class="nav-list">
+        <li><a href="#mod-tokenizer"><code>libs/tokenizer.py</code></a></li>
+        <li><a href="#mod-alignment"><code>libs/alignment.py</code></a></li>
+        <li><a href="#mod-prep-common"><code>libs/preprocessing_common.py</code></a></li>
+        <li><a href="#mod-dataset-parsing"><code>libs/dataset_parsing.py</code></a></li>
+        <li><a href="#mod-dataset-builder"><code>libs/dataset_builder.py</code></a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-title">SFT·GRPO 강화학습·스트리밍 (4개)</div>
+      <ul class="nav-list">
+        <li><a href="#mod-training"><code>libs/training.py</code></a></li>
+        <li><a href="#mod-grpo-rollout"><code>libs/grpo_rollout.py</code></a></li>
+        <li><a href="#mod-grpo"><code>libs/grpo.py</code></a></li>
+        <li><a href="#mod-streaming"><code>libs/streaming.py</code></a></li>
+      </ul>
+    </div>
+  </aside>
+
+  <!-- Main Content -->
+  <main class="content">
+    <header class="hero">
+      <div class="badge-row">
+        <span class="badge badge-blue">Dual-Stream Hierarchical Transformer</span>
+        <span class="badge badge-indigo">Hibiki-Zero Paradigm</span>
+        <span class="badge badge-emerald">12.5Hz (80ms) Real-Time Streaming</span>
+        <span class="badge badge-amber">Stage 1 SFT + Stage 2 GRPO RL</span>
+        <span class="badge badge-purple">21 Python Files Analyzed (excl. sampling_train.py)</span>
+      </div>
+      <h1>EDarch 영-한 실시간 스트리밍 동시통역 시스템 기술 보고서</h1>
+      <p>
+        본 문서는 <code>sampling_train.py</code>를 제외한 루트 실행 스크립트 5종과 <code>libs/</code> 코어 패키지 하위 16개 모듈(총 21개 파이썬 파일)을 전수 분석하여,
+        각 파일 내 모든 <strong>클래스·함수의 작동 원리</strong>, 적용된 <strong>딥러닝 및 시스템 엔지니어링 기법</strong>,
+        <strong>모듈 간 상호 참조 아키텍처</strong>, 그리고 <strong>전처리 → Stage 1 SFT → Stage 2 GRPO 강화학습 → 80ms 스트리밍 추론</strong>의 전체 프로세스 흐름을 정리한 종합 기술 보고서입니다.
+      </p>
+    </header>
+
+    <!-- ===================================================================== -->
+    <!-- SECTION 1: SYSTEM OVERVIEW & MULTISTREAM SPECIFICATION                -->
+    <!-- ===================================================================== -->
+    <section id="sec-overview" class="report-section">
+      <h2 class="section-title">1. 시스템 아키텍처 개요 및 멀티스트림 텐서 규격</h2>
+      <p>
+        <strong>EDarch</strong>는 시간축을 처리하는 <strong>Temporal Transformer</strong>와 단일 프레임(80ms, 12.5Hz) 내에서 다중 오디오 코드북을 깊이 방향으로 자기회귀 생성하는 <strong>Depformer(Depth Transformer)</strong>를 결합한 계층형(Hierarchical) 듀얼 스트림 아키텍처입니다.
+        특히 <strong>Hibiki-Zero</strong> 패러다임을 채택하여, 단어 단위의 영-한 수동 정렬 라벨 없이도 <em>(1) 문장 단위 인과 정렬 지도학습(Stage 1 SFT)</em>과 <em>(2) Group Relative Policy Optimization 기반 저지연 동시통역 강화학습(Stage 2 GRPO)</em>만으로 동시통역 정책을 학습합니다.
+      </p>
+
+      <div class="grid-2">
+        <div class="card">
+          <h4>멀티스트림 코드 텐서 규격 <code>codes: [B, 1 + 2Q, T]</code></h4>
+          <p>전처리된 모든 <code>.pt</code> 학습 샘플과 모델 입출력은 시간 프레임 <code>T</code>(1프레임 = 80ms = 1,920 샘플 @ 24kHz)에 대해 총 <code>K = 1 + 2Q</code>개의 병렬 스트림을 공유합니다.</p>
+          <ul>
+            <li><strong>스트림 <code>0</code> (1개, Inner Monologue)</strong>: 타깃 한국어 SentencePiece 서브워드 토큰 스트림. 침묵/대기 프레임은 <code>TEXT_PAD_ID(3)</code>, 통역 완료 시점은 <code>TEXT_EOS_ID(2)</code>, 마스킹 위치는 <code>ZERO_TOKEN_ID(-1)</code>.</li>
+            <li><strong>스트림 <code>1 .. Q</code> (Q개, 타깃 한국어 오디오)</strong>: Mimi 신경망 오디오 코덱의 RVQ 이산 토큰. 스트림 <code>1</code>은 의미(Semantic) 코드북, 스트림 <code>2..Q</code>는 음향(Acoustic) 잔차 코드북.</li>
+            <li><strong>스트림 <code>Q+1 .. 2Q</code> (Q개, 소스 영어 오디오)</strong>: 입력 영어 음성의 Mimi RVQ 코드북(<code>Q+1</code>: Semantic, <code>Q+2..2Q</code>: Acoustic).</li>
+          </ul>
+        </div>
+
+        <div class="card">
+          <h4>음향 지연 패턴 (Acoustic Delay Pattern) &amp; 프리셋</h4>
+          <p>동일 시간 프레임 내에서 Semantic 코드북이 결정된 뒤 Acoustic 잔차 코드북들이 한 프레임 뒤따라 생성되도록 <code>cfg.delays</code>가 설계되어 있습니다.</p>
+          <div class="formula-box">
+            delays = [0] (텍스트) + [0, 1, 1, ..., 1] (타깃 오디오 Q개) + [0, 1, 1, ..., 1] (소스 오디오 Q개)
+          </div>
+          <table>
+            <thead>
+              <tr>
+                <th>항목</th>
+                <th><code>1b</code> 프리셋 (<code>EDarch_m_1b</code>)</th>
+                <th><code>2b</code> 프리셋 (<code>EDarch_2b</code>)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Temporal Transformer</td>
+                <td><code>dim=2048</code>, <code>layers=16</code>, <code>heads=16</code>, <code>ffn=5632</code></td>
+                <td><code>dim=2560</code>, <code>layers=24</code>, <code>heads=20</code>, <code>ffn=7040</code></td>
+              </tr>
+              <tr>
+                <td>Depformer</td>
+                <td><code>dim=1024</code>, <code>layers=4</code>, <code>heads=16</code>, <code>ffn=2048</code></td>
+                <td><code>dim=1024</code>, <code>layers=4</code>, <code>heads=16</code>, <code>ffn=2048</code></td>
+              </tr>
+              <tr>
+                <td>스트림당 코드북 (<code>Q</code>) / 총 스트림</td>
+                <td><code>Q = 8</code> / 총 <code>17</code> 스트림</td>
+                <td><code>Q = 16</code> / 총 <code>33</code> 스트림</td>
+              </tr>
+              <tr>
+                <td>Depformer 가중치 스케줄</td>
+                <td><code>[0, 1, 2, 3, 4, 5, 6, 7]</code> (8개 독립 가중치)</td>
+                <td><code>[0..7, 8, 8, ..., 8]</code> (8번 이후 가중치 공유)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================================================================== -->
+    <!-- SECTION 2: CORE ALGORITHMS & ENGINEERING TECHNIQUES                   -->
+    <!-- ===================================================================== -->
+    <section id="sec-techniques" class="report-section">
+      <h2 class="section-title">2. 코드베이스에 적용된 핵심 기법 (Key Techniques)</h2>
+
+      <div class="grid-2">
+        <div class="card">
+          <h4>① 계층형 Temporal + Step-Indexed Depformer</h4>
+          <ul>
+            <li><strong>Temporal Transformer</strong>: <code>1 + 2Q</code>개 스트림 임베딩의 합과 화자 유사도 조건 임베딩(<code>SpeakerSimilarityConditioner</code>)을 입력받아 시간축 인과 어텐션(슬라이딩 윈도우 <code>max_context=1000</code> 프레임 = 80초, RoPE 적용)을 수행하고 은닉 상태 <code>z_t</code>와 한국어 텍스트 로짓을 출력합니다.</li>
+            <li><strong>StepIndexedLinear / StepIndexedSwiGLU</strong>: Depformer는 시간축 RoPE 없이 깊이축(<code>cb = 0 .. Q-1</code>)에 대해 동작합니다. 코드북 인덱스별로 서로 다른 선형 투영 및 FFN 가중치를 적용하되, <code>depformer_weights_schedule</code>에서 동일한 인덱스가 연속되는 구간을 <code>_build_schedule_runs()</code>로 압축해 단일 행렬곱으로 묶어 실행합니다.</li>
+            <li><strong>LowRankScaledEmbedding</strong>: Depformer 입력 임베딩을 <code>low_rank=128</code> 차원으로 먼저 임베딩한 뒤 <code>1024</code> 차원으로 투영하여 파라미터를 절감하고, 패딩 토큰(<code>zero_idx=-1</code>)은 정확히 <code>0</code> 벡터로 마스킹합니다.</li>
+          </ul>
+        </div>
+
+        <div class="card">
+          <h4>② 지연 공간(Delayed Space) 병렬 학습 &amp; 순환 링 버퍼 추론</h4>
+          <ul>
+            <li><strong>Delayed Space Teacher Forcing</strong>: <code>delay_sequence()</code>로各 스트림을 지연량(0 또는 1)만큼 우측 시프트하고 앞에 BOS 토큰(<code>text_bos_id=text_card</code>, <code>audio_bos_id=audio_card</code>)을 붙입니다. 학습 시 모든 시간 프레임과 코드북 스텝을 <code>forward_depformer_parallel()</code>을 통해 <code>[B * T, K_a, D_dep]</code> 배치로 한 번에 병렬 연산합니다.</li>
+            <li><strong>소스 오디오 보조 손실 &amp; 추론 가중치 필터링</strong>: Stage 1에서는 <code>train_on_source_audio=True</code>로 설정해 타깃 오디오(<code>Q</code>개)뿐 아니라 소스 오디오(<code>Q</code>개) 예측까지 총 <code>2Q</code> 깊이를 학습하여 표현력을 높이고, Stage 2 및 추론 시에는 <code>load_state_dict_for_inference()</code>로 타깃 <code>Q</code>개 코드북에 해당하는 가중치만 정확히 슬라이싱해 로드합니다.</li>
+            <li><strong>순환 링 버퍼 (Circular Ring Buffer)</strong>: <code>EDarchStreamingGenerator</code>는 길이 <code>max_delay * 2 + 3</code>(5프레임) 크기의 <code>ring_cache</code>를 두고, 입력 소스 토큰은 <code>(step_offset + 1 + d) % ring_len</code>에 기록하고 출력 토큰은 <code>step_offset - max_delay</code> 기준으로 지연 오프셋을 더해 꺼냄으로써 시간축이 완벽히 복원된 스트리밍 출력을 방출합니다.</li>
+          </ul>
+        </div>
+
+        <div class="card">
+          <h4>③ Inner Monologue 3중 정밀 정렬 &amp; 한국어 연음 로마자 TTS</h4>
+          <ul>
+            <li><strong>인과 정렬 제약 (Causal Placement)</strong>: 원문 영어 발화가 끝난 프레임(<code>en_end_frame</code>) 이후에 한국어 번역 오디오가 배치되도록 보장하며, 한국어 텍스트 토큰이 오디오보다 <code>monologue_lead_frames</code>(기본 1프레임 = 80ms) 앞서 방출되도록 정렬합니다.</li>
+            <li><strong>3중 정렬 엔진 (<code>libs/alignment.py</code>)</strong>:
+              <ol>
+                <li><strong>Energy VAD 정렬</strong>: 80ms 프레임별 RMS 에너지와 적응형 임계값(<code>-35dB</code>), 감마 압축(<code>0.6</code>) 활동도 누적분포에 서브워드 글자 수 가중치를 매핑(외부 모델 없이 즉시 동작).</li>
+                <li><strong>벡터화 CTC Viterbi 강제 정렬</strong>: 한국어 Wav2Vec2(<code>kresnik/wav2vec2-large-xlsr-korean</code>) 프레임 로그 확률 행렬에 대해 <code>c0(유지), c1(이전 상태), c2(블랭크 건너뛰기)</code> 전이를 텐서 연산으로 벡터화한 Viterbi DP로 음절 경계 추출.</li>
+                <li><strong>Whisper 단어 타임스탬프 정렬</strong>: HuggingFace ASR 파이프라인의 단어 청크 구간 내 글자 수 비례 보간.</li>
+              </ol>
+            </li>
+            <li><strong>한국어 연음 규칙 반영 MMS VITS 로마자 변환</strong>: 71693 데이터셋(한국어 음성 미포함) 전처리 시 <code>facebook/mms-tts-kor</code> 모델 입력을 위해 한글 유니코드(<code>0xAC00..0xD7A3</code>)를 초·중·종성으로 분해하고 다음 음절 초성이 <code>ㅇ(11)</code>일 때 종성을 연음 이동(<code>_LIAISON_NEXT_CHO</code>)시키는 자체 로마자 변환기를 내장했습니다.</li>
+          </ul>
+        </div>
+
+        <div class="card">
+          <h4>④ Hibiki-Zero Stage 2 GRPO 강화학습 &amp; 샘플링 분포 정합</h4>
+          <ul>
+            <li><strong>배치 병렬 스트리밍 롤아웃</strong>: 프롬프트마다 <code>G</code>개(기본 4개) 궤적을 <code>EDarchStreamingGenerator(batch_size=G)</code>로 동시 롤아웃합니다. 원문 진행 중에는 조기 종료를 막기 위해 <code>suppress_eos=True</code>로 EOS 로짓을 <code>-inf</code>로 마스킹하고, 원문 종료 후 무음 꼬리 구간에서만 EOS를 허용합니다.</li>
+            <li><strong>복합 보상 (Reward)</strong>: <em>토큰+음절 Smoothed BLEU (다중 발화 시 중간 시점 Process BLEU 30% 반영)</em> - <em>실시간 LAAL 지연시간(초)</em> + <em>Semantic 오디오 코드북 전이 건강도</em> - <em>조기 추측(Anti-Cheat) 페널티</em>를 합산한 뒤 그룹 내 평균·표준편차로 정규화해 Advantage <code>A_g</code>를 계산합니다.</li>
+            <li><strong>샘플링 조건 정합 로그확률 &amp; Schulman k3 KL</strong>: <code>compute_token_log_probs()</code>는 롤아웃 시 사용된 CFG 결합, 조기 EOS 억제, 온도 스케일링, Top-k 마스킹(<code>_mask_logits_top_k_with_targets</code>)을 그대로 재현한 분포에서 로그 확률을 추출하여 PPO Clipped Surrogate 손실과 항상 음수가 아닌 <strong>Schulman k3 KL 추정량</strong>(<code>exp(log_ref - log_new) - (log_ref - log_new) - 1</code>)을 계산합니다.</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="card">
+        <h4>⑤ 대규모 데이터 저메모리 처리 &amp; 시스템 안정성 엔지니어링</h4>
+        <ul>
+          <li><strong>부트스트랩 분리 &amp; PEP 562 지연 로딩</strong>: 루트 실행 스크립트는 PyTorch 임포트 전에 순수 표준 라이브러리 모듈인 <code>libs.cli</code>와 <code>libs.env</code>만 호출하여 OneDrive 외부(<code>%LOCALAPPDATA%\EDarch_venv</code>)에 가상환경과 CUDA 12.8 패키지를 자동 구축한 후 프로세스를 재실행(<code>EDARCH_REEXEC=1</code>)합니다. 또한 <code>libs/__init__.py</code>는 <code>__getattr__</code> 지연 로딩으로 불필요한 무거운 모듈 로드를 방지합니다.</li>
+          <li><strong>초과 길이 윈도우 이진 분할 트리 &amp; 무중단 이어하기</strong>: 전처리 중 에피소드 총 프레임이 <code>context_frames(1000)</code>를 초과하면 발화 리스트를 절반으로 나누어 <code>_w0000_p0</code>, <code>_w0000_p1</code> 서브트리로 재귀 분할하며, 재실행 시 <code>count_completed_window_tree()</code>가 리프 <code>.pt</code> 완성 여부를 검사해 완료된 트리는 WAV 로드 없이 즉시 건너뜁니다.</li>
+          <li><strong>VRAM 최적화 &amp; Plateau 결합 스케줄러</strong>: BF16 마스터 가중치 전환(<code>apply_bf16_master_weights_if_supported</code>, VRAM 50% 절감), <code>bitsandbytes</code> 기반 8-bit/Paged 8-bit AdamW 자동 설치 및 직렬화 정제(<code>sanitize_optimizer_state_for_save</code>), 선형 워밍업 + 코사인 감쇠 도중 스텝 EMA 및 에폭 검증 지표가 정체되면 학습률을 자동 감쇠하는 <code>WarmupCosinePlateauScheduler</code>가 구현되어 있습니다.</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- ===================================================================== -->
+    <!-- SECTION 3: CROSS-REFERENCE ARCHITECTURE                               -->
+    <!-- ===================================================================== -->
+    <section id="sec-xref" class="report-section">
+      <h2 class="section-title">3. 전체 코드의 상호 참조 관계 (Cross-Reference Architecture)</h2>
+      <p>
+        전체 코드베이스는 <strong>① 루트 실행 진입점 계층(5개)</strong> → <strong>② 순수 표준 라이브러리 부트스트랩 계층(2개)</strong> → <strong>③ 파이프라인·학습·추론 엔진 계층(9개)</strong> → <strong>④ 코어 신경망·코덱·토크나이저·설정 계층(5개)</strong>의 4계층 단방향 의존성 구조를 따릅니다. 순환 참조(Circular Import)가 없으며, <code>verify_preprocessed_split()</code> 등 교차 검증 함수만 함수 내부 지연 임포트를 사용합니다.
+      </p>
+
+      <div class="flow-diagram">
+<pre><code>[루트 실행 진입점 계층 (Thin CLI Runners)]
+ ├── preprocess_datasets.py ──┬──► libs.cli.build_preprocess_datasets_parser()
+ │                            ├──► libs.env.ensure_venv_and_reexec()
+ │                            └──► libs.dataset_builder.run_preprocess_datasets()
+ ├── train.py ────────────────┬──► libs.cli.build_train_parser()
+ │                            ├──► libs.env.ensure_venv_and_reexec()
+ │                            └──► libs.training.run_sft_training()
+ ├── train_grpo.py ───────────┬──► libs.cli.build_grpo_parser()
+ │                            ├──► libs.env.ensure_venv_and_reexec()
+ │                            └──► libs.grpo.run_grpo_training()
+ ├── run.py ──────────────────┬──► libs.cli.build_infer_parser()
+ │                            ├──► libs.env.ensure_venv_and_reexec()
+ │                            └──► libs.streaming.run_streaming_inference()
+ └── verify.py ───────────────┬──► libs.cli.build_verify_parser()
+                              ├──► libs.env.ensure_venv_and_reexec()
+                              ├──► libs.tokenizer.{train_spm_tokenizer_from_cli, run_tokenizer_self_test}
+                              └──► libs.streaming.run_bottom_up_verification()
+
+[libs/ 내부 모듈 간 상호 참조 그래프]
+ • libs/cli.py ──────────────────► libs/env.py (PROJECT_DIR, add_env_cli_args, get_default_*_checkpoint_path)
+ • libs/layers.py ───────────────► (독립 PyTorch 레이어 모듈)
+ • libs/config.py ───────────────► (독립 설정 데이터클래스 모듈)
+ • libs/tokenizer.py ────────────► (독립 SentencePiece &amp; JSON 텍스트 정규화 모듈)
+ • libs/optim.py ────────────────► (독립 AMP / AdamW / WarmupCosinePlateauScheduler 모듈)
+ • libs/codec.py ────────────────► libs/config.py (EDarchConfig)
+ • libs/model.py ────────────────► libs/config.py (EDarchConfig), libs/layers.py (LowRankScaledEmbedding, RMSNormFP32,
+                                   SpeakerSimilarityConditioner, StreamingTransformerStack, LayerKVCache, delay/undelay)
+ • libs/alignment.py ────────────► libs/codec.py (FRAME_RATE, SAMPLE_RATE, SAMPLES_PER_FRAME, resample_wav)
+ • libs/preprocessing_common.py ─► libs/codec.py (load_mono_wav_24k, resample_wav, SAMPLE_RATE, SAMPLES_PER_FRAME),
+                                   libs/env.py (atomic_torch_save),
+                                   libs/tokenizer.py (TEXT_EOS_ID, TEXT_PAD_ID, clean_transcript_text, normalize_korean_text)
+ • libs/dataset_parsing.py ──────► libs/preprocessing_common.py (UtteranceSpan, BroadcastUtterance71379, batched_pool_map,
+                                   fast_scandir_files, interleave_lists, mark_*_segment_breaks, parse_71379_scene_and_seq),
+                                   libs/tokenizer.py (classify_71379_accent, clean_transcript_text, extract_json_records,
+                                   is_71693_record, normalize_record_keys, parse_hhmmss)
+ • libs/dataset_builder.py ──────► libs/alignment.py, libs/codec.py, libs/config.py, libs/dataset_parsing.py,
+                                   libs/env.py, libs/preprocessing_common.py, libs/tokenizer.py,
+                                   [지연 참조] libs/training.py (PreprocessedPtDataset), libs/grpo_rollout.py (GRPOPromptDataset)
+ • libs/training.py ─────────────► libs/codec.py (MiniMimiCodec), libs/config.py (EDarchConfig),
+                                   libs/env.py (atomic_torch_save, setup_device),
+                                   libs/model.py (EDarchModel, adapt_EDarch_for_korean_vocab), libs/optim.py
+ • libs/streaming.py ────────────► libs/codec.py (MiniMimiCodec, load_mono_wav_24k, resolve_inference_codec),
+                                   libs/config.py (EDarchConfig), libs/env.py (setup_device),
+                                   libs/model.py (EDarchModel), libs/optim.py (resolve_amp_context),
+                                   libs/tokenizer.py (load_korean_tokenizer)
+ • libs/grpo_rollout.py ─────────► libs/config.py (EDarchConfig), libs/model.py (EDarchModel),
+                                   libs/streaming.py (EDarchStreamingGenerator),
+                                   libs/training.py (list_preprocessed_pt_files, load_and_validate_pt_item)
+ • libs/grpo.py ─────────────────► libs/codec.py (MiniMimiCodec), libs/config.py (EDarchConfig),
+                                   libs/env.py (atomic_torch_save, setup_device), libs/grpo_rollout.py,
+                                   libs/model.py (EDarchModel, EDarchSequenceLogProbs), libs/optim.py,
+                                   libs/tokenizer.py (load_korean_tokenizer)</code></pre>
+      </div>
+
+      <table>
+        <thead>
+          <tr>
+            <th>모듈명</th>
+            <th>직접 임포트하는 내부 모듈 (Outgoing)</th>
+            <th>해당 모듈을 참조하는 외부 모듈 (Incoming)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>libs/env.py</code></td>
+            <td>없음 (표준 라이브러리 + 함수 내 지연 <code>torch</code>)</td>
+            <td>5개 루트 스크립트, <code>cli.py</code>, <code>preprocessing_common.py</code>, <code>dataset_builder.py</code>, <code>training.py</code>, <code>grpo.py</code>, <code>streaming.py</code></td>
+          </tr>
+          <tr>
+            <td><code>libs/cli.py</code></td>
+            <td><code>libs.env</code></td>
+            <td><code>preprocess_datasets.py</code>, <code>train.py</code>, <code>train_grpo.py</code>, <code>run.py</code>, <code>verify.py</code></td>
+          </tr>
+          <tr>
+            <td><code>libs/config.py</code></td>
+            <td>없음</td>
+            <td><code>__init__.py</code>, <code>codec.py</code>, <code>model.py</code>, <code>dataset_builder.py</code>, <code>training.py</code>, <code>grpo_rollout.py</code>, <code>grpo.py</code>, <code>streaming.py</code></td>
+          </tr>
+          <tr>
+            <td><code>libs/tokenizer.py</code></td>
+            <td>없음 (<code>sentencepiece</code> 사용)</td>
+            <td><code>__init__.py</code>, <code>verify.py</code>, <code>preprocessing_common.py</code>, <code>dataset_parsing.py</code>, <code>dataset_builder.py</code>, <code>grpo.py</code>, <code>streaming.py</code></td>
+          </tr>
+          <tr>
+            <td><code>libs/layers.py</code></td>
+            <td>없음</td>
+            <td><code>model.py</code></td>
+          </tr>
+          <tr>
+            <td><code>libs/codec.py</code></td>
+            <td><code>libs.config</code></td>
+            <td><code>__init__.py</code>, <code>alignment.py</code>, <code>preprocessing_common.py</code>, <code>dataset_builder.py</code>, <code>training.py</code>, <code>grpo.py</code>, <code>streaming.py</code></td>
+          </tr>
+          <tr>
+            <td><code>libs/model.py</code></td>
+            <td><code>libs.config</code>, <code>libs.layers</code></td>
+            <td><code>__init__.py</code>, <code>training.py</code>, <code>grpo_rollout.py</code>, <code>grpo.py</code>, <code>streaming.py</code></td>
+          </tr>
+          <tr>
+            <td><code>libs/optim.py</code></td>
+            <td>없음</td>
+            <td><code>training.py</code>, <code>grpo.py</code>, <code>streaming.py</code></td>
+          </tr>
+          <tr>
+            <td><code>libs/alignment.py</code></td>
+            <td><code>libs.codec</code></td>
+            <td><code>dataset_builder.py</code></td>
+          </tr>
+          <tr>
+            <td><code>libs/preprocessing_common.py</code></td>
+            <td><code>libs.codec</code>, <code>libs.env</code>, <code>libs.tokenizer</code></td>
+            <td><code>__init__.py</code>, <code>dataset_parsing.py</code>, <code>dataset_builder.py</code></td>
+          </tr>
+          <tr>
+            <td><code>libs/dataset_parsing.py</code></td>
+            <td><code>libs.preprocessing_common</code>, <code>libs.tokenizer</code></td>
+            <td><code>__init__.py</code>, <code>dataset_builder.py</code></td>
+          </tr>
+          <tr>
+            <td><code>libs/dataset_builder.py</code></td>
+            <td><code>alignment</code>, <code>codec</code>, <code>config</code>, <code>dataset_parsing</code>, <code>env</code>, <code>preprocessing_common</code>, <code>tokenizer</code>, <code>training</code>, <code>grpo_rollout</code></td>
+            <td><code>__init__.py</code>, <code>preprocess_datasets.py</code></td>
+          </tr>
+          <tr>
+            <td><code>libs/training.py</code></td>
+            <td><code>codec</code>, <code>config</code>, <code>env</code>, <code>model</code>, <code>optim</code></td>
+            <td><code>train.py</code>, <code>grpo_rollout.py</code>, <code>dataset_builder.py</code></td>
+          </tr>
+          <tr>
+            <td><code>libs/grpo_rollout.py</code></td>
+            <td><code>config</code>, <code>model</code>, <code>streaming</code>, <code>training</code></td>
+            <td><code>__init__.py</code>, <code>grpo.py</code>, <code>dataset_builder.py</code></td>
+          </tr>
+          <tr>
+            <td><code>libs/grpo.py</code></td>
+            <td><code>codec</code>, <code>config</code>, <code>env</code>, <code>grpo_rollout</code>, <code>model</code>, <code>optim</code>, <code>tokenizer</code></td>
+            <td><code>__init__.py</code>, <code>train_grpo.py</code></td>
+          </tr>
+          <tr>
+            <td><code>libs/streaming.py</code></td>
+            <td><code>codec</code>, <code>config</code>, <code>env</code>, <code>model</code>, <code>optim</code>, <code>tokenizer</code></td>
+            <td><code>__init__.py</code>, <code>run.py</code>, <code>verify.py</code>, <code>grpo_rollout.py</code></td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- ===================================================================== -->
+    <!-- SECTION 4: END-TO-END PROCESS FLOWS                                   -->
+    <!-- ===================================================================== -->
+    <section id="sec-workflows" class="report-section">
+      <h2 class="section-title">4. 전체 파이프라인 프로세스 흐름 (Process Workflows)</h2>
+
+      <h3 class="subsection-title">4.1 파이프라인 1: 데이터셋 탐색·토크나이저 자동 학습·정밀 정렬 전처리 (<code>preprocess_datasets.py</code>)</h3>
+      <div class="step-box">
+        <div class="step-num">1</div>
+        <div class="step-body">
+          <h5>CLI 파싱, 가상환경 부트스트랩 및 선택 패키지 점검</h5>
+          <p><code>build_preprocess_datasets_parser()</code>로 인자를 파싱하고 <code>ensure_venv_and_reexec()</code>로 가상환경에서 재실행한 뒤, <code>ensure_preprocess_optional_packages()</code>가 <code>transformers</code>, <code>huggingface_hub</code>, <code>edge-tts</code> 누락 시 자동 설치합니다.</p>
+        </div>
+      </div>
+      <div class="step-box">
+        <div class="step-num">2</div>
+        <div class="step-body">
+          <h5>AI-Hub 71693·71379 분할 디렉터리 탐색 및 첫 분할 저메모리 병렬 파싱</h5>
+          <p><code>discover_71693_splits()</code>와 <code>discover_71379_splits()</code>로 <code>Training</code>/<code>Validation</code>(및 <code>Sublabel/SbL/1.한국어</code>) 경로를 찾고, RAM 중복 점유를 피하기 위해 <code>parse_single_split()</code>으로 첫 분할(<code>train</code>)만 먼저 멀티스레드 배치(<code>batched_pool_map</code>)로 파싱합니다. 이때 미번역 구간·화자 변경·순번 단절에 <code>segment_break=True</code>를 표시합니다.</p>
+        </div>
+      </div>
+      <div class="step-box">
+        <div class="step-num">3</div>
+        <div class="step-body">
+          <h5>한국어 SentencePiece 토크나이저(<code>ko_spm.model</code>) 자동 구축 또는 로드</h5>
+          <p>지정된 토크나이저 파일이 없으면 파싱된 71693·71379 한국어 문장과 Sublabel 학술 문장을 NFC 정규화하여 수집한 뒤, <code>train_korean_sentencepiece()</code>로 <code>&lt;unk&gt;=0, &lt;s&gt;=1, &lt;/s&gt;=2, &lt;pad&gt;=3</code> 및 UTF-8 Byte-Fallback이 적용된 Unigram 모델을 학습합니다.</p>
+        </div>
+      </div>
+      <div class="step-box">
+        <div class="step-num">4</div>
+        <div class="step-body">
+          <h5>에피소드 윈도우 슬라이싱, 이진 분할 트리 &amp; Inner Monologue 정렬·조립</h5>
+          <p><code>process_71379_to_pt()</code>와 <code>process_71693_to_pt()</code>가 발화들을 목표 윈도우(기본 35초, 최대 휴지기 8초)로 묶습니다. 71693의 경우 로컬 GPU <code>facebook/mms-tts-kor</code>(또는 Edge TTS / 커스텀 훅)로 한국어 음성을 합성합니다. 각 발화에 대해 <code>compute_aligned_token_placement()</code>로 한국어 오디오 시작 샘플과 텍스트 토큰 프레임 위치를 결정하며, 총 프레임이 <code>context_frames(1000)</code>를 넘으면 발화 리스트를 이진 분할(<code>_p0</code>, <code>_p1</code>)하여 큐에 다시 넣습니다. 이후 <code>assemble_multistream_example()</code>이 인과 오버랩 Mimi 인코딩(<code>encode_mimi_timeline</code>)을 수행해 <code>codes: [1+2Q, T]</code>와 Stage 2 메타데이터(<code>src_start_frames</code>, <code>src_end_frames</code>, <code>ref_token_groups</code>)를 조립하고 <code>atomic_torch_save()</code>로 저장합니다.</p>
+        </div>
+      </div>
+      <div class="step-box">
+        <div class="step-num">5</div>
+        <div class="step-body">
+          <h5>데이터셋 로더 교차 검증 및 매니페스트 출력</h5>
+          <p><code>verify_preprocessed_split()</code>이 생성된 <code>train</code>/<code>val</code> 폴더를 <code>PreprocessedPtDataset</code>과 <code>GRPOPromptDataset</code>으로 직접 열어 첫·중간·끝 샘플을 검증하고 <code>preprocessing_manifest.json</code>을 기록합니다.</p>
+        </div>
+      </div>
+
+      <h3 class="subsection-title">4.2 파이프라인 2: Stage 1 문장 단위 인과 정렬 지도학습 (<code>train.py</code> → <code>libs/training.py</code>)</h3>
+      <div class="step-box">
+        <div class="step-num">1</div>
+        <div class="step-body">
+          <h5>모델 초기화 / 체크포인트 재개 / 한국어 어휘 어댑테이션</h5>
+          <p><code>--resume</code>(학습 상태 완전 복원), <code>--init-from</code>(사전학습 가중치 로드 후 필요 시 <code>adapt_EDarch_for_korean_vocab()</code>으로 특수 토큰 보존 어휘 교체), 또는 프리셋 신규 초기화를 수행하고, 요청 시 <code>apply_bf16_master_weights_if_supported()</code>와 <code>set_gradient_checkpointing(True)</code>를 적용합니다.</p>
+        </div>
+      </div>
+      <div class="step-box">
+        <div class="step-num">2</div>
+        <div class="step-body">
+          <h5>DataLoader(<code>PreprocessedPtDataset</code> + <code>CollatePad</code>) 및 옵티마이저·스케줄러 준비</h5>
+          <p>가변 길이 <code>.pt</code> 샘플들을 배치 내 최대 길이로 <code>zero_token_id(-1)</code> 패딩하며, 임베딩과 1D 정규화 가중치를 Weight Decay에서 제외한 파라미터 그룹으로 32-bit 또는 8-bit AdamW와 <code>WarmupCosinePlateauScheduler(mode="min")</code>를 생성합니다.</p>
+        </div>
+      </div>
+      <div class="step-box">
+        <div class="step-num">3</div>
+        <div class="step-body">
+          <h5>Delayed Space 병렬 순전파 및 가중 교차 엔트로피 손실 계산 (<code>EDarchModel.compute_loss</code>)</h5>
+          <p>학습 중 <code>cfg_dropout=0.1</code> 확률로 화자 유사도 구간을 <code>null_idx(5)</code>로 마스킹하여 Classifier-Free Guidance 조건부/비조건부 표현을 동시에 학습합니다. 텍스트 스트림에서는 대기 토큰(<code>TEXT_PAD_ID=3</code>)에 가중치 <code>0.5</code>를, 오디오 스트림에서는 타깃 Semantic 코드북(<code>cb=0</code>)에 가중치 <code>10.0</code>, Acoustic 코드북에 <code>1.0</code>, 소스 오디오 보조 코드북(<code>cb >= Q</code>)에 <code>0.2</code>를 부여해 가중 Cross-Entropy 손실을 계산합니다.</p>
+        </div>
+      </div>
+      <div class="step-box">
+        <div class="step-num">4</div>
+        <div class="step-body">
+          <h5>Gradient Accumulation, 정체 감지 LR 감쇠, 검증 평가 및 원자적 체크포인트 저장</h5>
+          <p><code>grad_accum_steps</code>마다 <code>step_optimizer_with_clip()</code>으로 언스케일링·클리핑·옵티마이저 스텝 및 EMA 손실 감시를 수행합니다. 주기적 중간 저장(<code>--save-every</code>)과 에폭 종료 후 검증 데이터셋 평가(<code>_evaluate_sft_validation</code>)를 거쳐 <code>EDarch_ckpt.pt</code> 및 최고 성능 <code>EDarch_ckpt_best.pt</code>를 저장합니다.</p>
+        </div>
+      </div>
+
+      <h3 class="subsection-title">4.3 파이프라인 3: Stage 2 GRPO 저지연 동시통역 강화학습 (<code>train_grpo.py</code> → <code>libs/grpo.py</code> &amp; <code>libs/grpo_rollout.py</code>)</h3>
+      <div class="step-box">
+        <div class="step-num">1</div>
+        <div class="step-body">
+          <h5>정책 모델(Policy) 및 동결 기준 모델(Reference) 초기화</h5>
+          <p>Stage 1 체크포인트로부터 추론 전용 타깃 스트림 가중치만 선별 로드(<code>train_on_source_audio=False</code>, <code>load_state_dict_for_inference</code>)하여 <code>policy_model</code>을 초기화하고, KL 페널티용 동결 복사본 <code>ref_model</code>을 CPU(기본) 또는 CUDA(BF16/FP16)에 배치합니다.</p>
+        </div>
+      </div>
+      <div class="step-box">
+        <div class="step-num">2</div>
+        <div class="step-body">
+          <h5>그룹 크기 <code>G</code> 스트리밍 롤아웃 생성 (<code>rollout_group_trajectories</code>)</h5>
+          <p><code>GRPOPromptDataset</code>에서 추출한 영어 소스 코드(<code>src_codes</code>)를 <code>G</code>배 확장하여 <code>EDarchStreamingGenerator</code>에 80ms 프레임 단위로 공급합니다. 원문 진행 중(<code>t &lt; src_len</code>)에는 <code>suppress_eos=True</code>로 조기 종료를 차단하고, 원문 종료 후에는 무음 코드(<code>silence_code</code>)를 최대 <code>max_tail_sec</code> 동안 공급하며 <code>G</code>개 궤적이 각각 <code>TEXT_EOS_ID(2)</code>를 방출할 때까지 스트리밍 생성합니다. 각 궤적의 EOS 이후 구간은 <code>zero_token_id(-1)</code>로 마스킹합니다.</p>
+        </div>
+      </div>
+      <div class="step-box">
+        <div class="step-num">3</div>
+        <div class="step-body">
+          <h5>BLEU + LAAL + 오디오 건강도 + 조기 추측 억제 복합 보상 및 그룹 정규화 우위 계산</h5>
+          <p><code>evaluate_rollout_group_rewards()</code>가 각 궤적 <code>g = 0 .. G-1</code>에 대해 ① 토큰·문자 결합 Smoothed BLEU 및 다중 발화 중간 시점 Process BLEU(<code>qual_score</code>), ② <code>compute_laal_latency_sec()</code> 기반 실시간 지연시간(초), ③ Semantic 코드북 인접 프레임 전이율(<code>audio_health</code>), ④ 최소 청취 프레임(<code>min_wait_frames=3</code>) 이전 발화·무응답·미종료 페널티(<code>anti_cheat_penalty</code>)를 계산해 총 보상 <code>R_g</code>와 그룹 정규화 우위 <code>A_g = (R_g - mean(R)) / (std(R) + 1e-5)</code>를 산출합니다.</p>
+        </div>
+      </div>
+      <div class="step-box">
+        <div class="step-num">4</div>
+        <div class="step-body">
+          <h5><code>old_lp</code> / <code>ref_lp</code> 캐싱 및 PPO 에폭별 GRPO 손실 역전파 (<code>compute_grpo_loss</code>)</h5>
+          <p>롤아웃 직후 정책 모델의 로그 확률(<code>old_lp</code>)과 기준 모델의 로그 확률(<code>ref_lp</code>)을 계산해 CPU 버퍼에 보관합니다. <code>grad_accum_steps</code>개의 프롬프트가 모이면 <code>ppo_epochs</code> 동안 현재 정책의 <code>new_lp</code>를 구해 텍스트와 오디오(Semantic 코드북 가중치 5배) 양쪽에 대해 <strong>Clipped Surrogate Policy Gradient + Schulman k3 KL 페널티</strong>를 역전파하고 <code>WarmupCosinePlateauScheduler(mode="max")</code>로 보상을 추적합니다.</p>
+        </div>
+      </div>
+
+      <h3 class="subsection-title">4.4 파이프라인 4: 80ms 실시간 스트리밍 추론 (<code>run.py</code> → <code>libs/streaming.py</code>)</h3>
+      <div class="step-box">
+        <div class="step-num">1</div>
+        <div class="step-body">
+          <h5>체크포인트·코덱·토크나이저 로드 및 입력 영어 음성 인코딩</h5>
+          <p><code>run_streaming_inference()</code>가 체크포인트의 <code>stage</code> 메타데이터를 확인해 기본 CFG 계수(Stage 2는 <code>rollout_cfg_coef=1.0</code>, Stage 1은 <code>3.0</code>)와 <code>default_sim_bin</code>을 자동 선택합니다. <code>resolve_inference_codec()</code>으로 외부 사전학습 Mimi(<code>kyutai/mimi</code>) 또는 내장 <code>MiniMimiCodec</code>을 로드하고, 입력 영어 WAV를 24kHz 모노로 읽어 <code>src_codes: [1, Q, T]</code>와 무음 프레임 <code>silence_code: [1, Q, 1]</code>로 인코딩합니다.</p>
+        </div>
+      </div>
+      <div class="step-box">
+        <div class="step-num">2</div>
+        <div class="step-body">
+          <h5>80ms 프레임 단위 <code>EDarchStreamingGenerator.step()</code> 실행</h5>
+          <p>매 스텝마다 ① 소스 오디오 토큰을 지연 오프셋이 반영된 <code>ring_cache</code> 위치에 기록하고, ② 현재 읽기 포인터의 멀티스트림 토큰으로 <code>forward_temporal()</code>(KV 캐시 및 CFG 결합)을 호출해 <code>z_t</code>와 텍스트 로짓을 얻습니다. ③ <code>sample_top_k()</code>로 한국어 텍스트 토큰을 샘플링한 뒤, ④ <code>forward_depformer_single_step()</code>을 <code>cb = 0 .. Q-1</code>까지 순차 호출해 타깃 한국어 오디오 코드북 <code>Q</code>개를 생성하고 <code>ring_cache</code>에 기록합니다. ⑤ <code>step_offset &gt; max_delay</code> 시점부터 음향 딜레이가 역정렬된 <code>(aligned_text, aligned_audio)</code>를 방출합니다.</p>
+        </div>
+      </div>
+      <div class="step-box">
+        <div class="step-num">3</div>
+        <div class="step-body">
+          <h5>무음 꼬리 플러시, EOS 말미 음절 보호 및 WAV/텍스트 복원</h5>
+          <p>원문 프레임 공급이 끝나면 <code>suppress_eos=False</code>로 전환하여 <code>silence_code</code>를 공급합니다. <code>TEXT_EOS_ID(2)</code>가 감지되면 한국어 마지막 음절의 음향 잔차 코드북이 잘리지 않도록 <code>eos_tail_frames</code>(기본 2프레임 = 160ms)만큼 추가 플러시한 뒤 루프를 종료하고, 누적된 오디오 코드를 코덱으로 디코딩해 24kHz WAV 파일로 저장하며 SentencePiece로 한국어 번역문을 출력합니다.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================================================================== -->
+    <!-- SECTION 5: FILE-BY-FILE DETAILED BREAKDOWN (21 PYTHON FILES)          -->
+    <!-- ===================================================================== -->
+    <section id="sec-files" class="report-section">
+      <h2 class="section-title">5. 파일별 클래스·함수 상세 분석 (총 21개 파일)</h2>
+
+      <!-- 5.1 ROOT RUNNERS -->
+      <h3 class="subsection-title">5.1 루트 실행 진입점 스크립트 (5개 파일)</h3>
+
+      <div id="mod-preprocess" class="module-card runner">
+        <div class="module-header">
+          <h3>preprocess_datasets.py</h3>
+          <span class="badge badge-amber">Root Execution Entrypoint (29 lines)</span>
+        </div>
+        <div class="meta-row">
+          <div class="meta-item"><strong>역할</strong>AI-Hub 71693·71379 Training/Validation 분할 일괄 전처리 CLI 진입점</div>
+          <div class="meta-item"><strong>임포트 모듈</strong><code>libs.cli.build_preprocess_datasets_parser</code>, <code>libs.env.ensure_venv_and_reexec</code>, (지연) <code>libs.dataset_builder.run_preprocess_datasets</code></div>
+        </div>
+        <table>
+          <thead>
+            <tr><th>함수명</th><th>시그니처</th><th>작동 원리 및 상세 설명</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>main</code></td>
+              <td><code>() -&gt; None</code></td>
+              <td>순수 표준 라이브러리 기반의 <code>build_preprocess_datasets_parser()</code>로 CLI 인자를 먼저 파싱한 뒤, <code>ensure_venv_and_reexec()</code>를 호출하여 가상환경 및 필수 패키지가 준비된 인터프리터로 전환합니다. 가상환경 진입 후 <code>libs.dataset_builder.run_preprocess_datasets(args)</code>를 지연 임포트하여 실제 전처리 파이프라인을 실행합니다.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="mod-train" class="module-card runner">
+        <div class="module-header">
+          <h3>train.py</h3>
+          <span class="badge badge-amber">Root Execution Entrypoint (29 lines)</span>
+        </div>
+        <div class="meta-row">
+          <div class="meta-item"><strong>역할</strong>EDarch Stage 1 문장 단위 지도학습(SFT) CLI 진입점</div>
+          <div class="meta-item"><strong>임포트 모듈</strong><code>libs.cli.build_train_parser</code>, <code>libs.env.ensure_venv_and_reexec</code>, (지연) <code>libs.training.run_sft_training</code></div>
+        </div>
+        <table>
+          <thead>
+            <tr><th>함수명</th><th>시그니처</th><th>작동 원리 및 상세 설명</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>main</code></td>
+              <td><code>() -&gt; None</code></td>
+              <td><code>build_train_parser()</code>로 Stage 1 학습 인자를 파싱하고 <code>ensure_venv_and_reexec()</code>로 가상환경을 보장한 뒤 <code>libs.training.run_sft_training(args)</code>에 실행을 위임합니다.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="mod-train-grpo" class="module-card runner">
+        <div class="module-header">
+          <h3>train_grpo.py</h3>
+          <span class="badge badge-amber">Root Execution Entrypoint (29 lines)</span>
+        </div>
+        <div class="meta-row">
+          <div class="meta-item"><strong>역할</strong>EDarch Stage 2 GRPO 저지연 동시통역 강화학습 CLI 진입점</div>
+          <div class="meta-item"><strong>임포트 모듈</strong><code>libs.cli.build_grpo_parser</code>, <code>libs.env.ensure_venv_and_reexec</code>, (지연) <code>libs.grpo.run_grpo_training</code></div>
+        </div>
+        <table>
+          <thead>
+            <tr><th>함수명</th><th>시그니처</th><th>작동 원리 및 상세 설명</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>main</code></td>
+              <td><code>() -&gt; None</code></td>
+              <td><code>build_grpo_parser()</code>로 Stage 2 GRPO 롤아웃·보상·KL 하이퍼파라미터를 파싱하고 가상환경 부트스트랩 후 <code>libs.grpo.run_grpo_training(args)</code>를 호출합니다.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="mod-run" class="module-card runner">
+        <div class="module-header">
+          <h3>run.py</h3>
+          <span class="badge badge-amber">Root Execution Entrypoint (29 lines)</span>
+        </div>
+        <div class="meta-row">
+          <div class="meta-item"><strong>역할</strong>실시간 80ms 스트리밍 영-한 동시통역 추론 CLI 진입점</div>
+          <div class="meta-item"><strong>임포트 모듈</strong><code>libs.cli.build_infer_parser</code>, <code>libs.env.ensure_venv_and_reexec</code>, (지연) <code>libs.streaming.run_streaming_inference</code></div>
+        </div>
+        <table>
+          <thead>
+            <tr><th>함수명</th><th>시그니처</th><th>작동 원리 및 상세 설명</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>main</code></td>
+              <td><code>() -&gt; None</code></td>
+              <td><code>build_infer_parser()</code>로 체크포인트, 코덱, 토크나이저, 입출력 WAV 경로를 파싱하고 가상환경 진입 후 <code>libs.streaming.run_streaming_inference(args)</code>를 실행합니다.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="mod-verify" class="module-card runner">
+        <div class="module-header">
+          <h3>verify.py</h3>
+          <span class="badge badge-amber">Root Execution Entrypoint (53 lines)</span>
+        </div>
+        <div class="meta-row">
+          <div class="meta-item"><strong>역할</strong>SentencePiece 토크나이저 단독 학습·검증 및 코어 신경망 Bottom-Up 무결성 검증 진입점</div>
+          <div class="meta-item"><strong>임포트 모듈</strong><code>libs.cli.build_verify_parser</code>, <code>libs.env.ensure_venv_and_reexec</code>, (지연) <code>libs.tokenizer</code>, <code>libs.streaming</code></div>
+        </div>
+        <table>
+          <thead>
+            <tr><th>함수명</th><th>시그니처</th><th>작동 원리 및 상세 설명</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>main</code></td>
+              <td><code>() -&gt; None</code></td>
+              <td>서브커맨드(<code>args.cmd</code>, 기본값 <code>"all"</code>)를 파싱하고 가상환경을 준비한 뒤 다음 분기를 수행합니다:
+                <ul>
+                  <li><code>cmd == "train-tokenizer"</code>: <code>libs.tokenizer.train_spm_tokenizer_from_cli()</code>를 호출해 코퍼스 또는 AI-Hub JSON에서 <code>.model</code> 파일을 생성.</li>
+                  <li><code>cmd in ("all", "tokenizer")</code>: <code>libs.tokenizer.run_tokenizer_self_test()</code>로 토크나이저 학습·바이트 폴백·무손실 복원 검증.</li>
+                  <li><code>cmd in ("all", "model")</code>: <code>libs.streaming.run_bottom_up_verification(preset)</code>으로 모델 초기화·1스텝 역전파·스트리밍 생성·파형 복원 검증.</li>
+                </ul>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- 5.2 PACKAGE, BOOTSTRAP & CONFIG -->
+      <h3 class="subsection-title">5.2 패키지 노출·부트스트랩·CLI·설정 모듈 (4개 파일)</h3>
+
+      <div id="mod-init" class="module-card boot">
+        <div class="module-header">
+          <h3>libs/__init__.py</h3>
+          <span class="badge badge-emerald">Lazy Package API (50 lines)</span>
+        </div>
+        <div class="meta-row">
+          <div class="meta-item"><strong>역할</strong>PEP 562(<code>__getattr__</code>) 기반 패키지 최상위 심볼(30종) 지연 로드 공개 API</div>
+          <div class="meta-item"><strong>적용 기법</strong><code>_EXPORT_MAP</code> 매핑 + <code>importlib.import_module</code> 동적 로딩 (가벼운 심볼 임포트 시 PyTorch 로드 방지)</div>
+        </div>
+        <table>
+          <thead>
+            <tr><th>심볼 / 함수명</th><th>시그니처</th><th>작동 원리 및 상세 설명</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>_EXPORT_MAP</code> / <code>__all__</code></td>
+              <td><code>dict[str, tuple[str, str]]</code></td>
+              <td><code>EDarchConfig</code>, <code>EDarchModel</code>, <code>EDarchStreamingGenerator</code>, <code>MiniMimiCodec</code>, <code>ExternalMimiCodec</code>, <code>train_korean_sentencepiece</code>, <code>run_preprocess_datasets</code>, <code>run_grpo_training</code> 등 30개 핵심 공개 심볼의 <code>(하위 모듈 경로, 속성명)</code> 매핑 테이블입니다.</td>
+            </tr>
+            <tr>
+              <td><code>__getattr__</code></td>
+              <td><code>(name: str) -&gt; Any</code></td>
+              <td>사용자가 <code>from libs import ...</code>로 심볼에 접근할 때만 해당 하위 모듈을 <code>importlib.import_module()</code>로 로드하여 반환합니다.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="mod-env" class="module-card boot">
+        <div class="module-header">
+          <h3>libs/env.py</h3>
+          <span class="badge badge-emerald">Environment &amp; Atomic I/O (257 lines)</span>
+        </div>
+        <div class="meta-row">
+          <div class="meta-item"><strong>역할</strong>가상환경 자동 구축·재실행, TF32 CUDA 디바이스 설정, 지수 백오프 원자적 파일 저장, 공통 CLI 인자 등록</div>
+          <div class="meta-item"><strong>핵심 상수</strong><code>DEFAULT_CUDA_INDEX_URL = "https://download.pytorch.org/whl/cu128"</code></div>
+        </div>
+        <table>
+          <thead>
+            <tr><th>함수명</th><th>시그니처</th><th>작동 원리 및 상세 설명</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>get_default_venv_dir</code></td>
+              <td><code>() -&gt; Path</code></td>
+              <td>환경변수 <code>EDARCH_VENV_DIR</code>이 없으면 Windows에서 OneDrive 파일 동기화 충돌을 피하기 위해 <code>%LOCALAPPDATA%\EDarch_venv</code>(비-Windows는 <code>~/.EDarch_venv</code>)를 반환합니다.</td>
+            </tr>
+            <tr>
+              <td><code>get_default_checkpoint_path</code><br/><code>get_default_grpo_checkpoint_path</code></td>
+              <td><code>() -&gt; Path</code></td>
+              <td>Stage 1 기본 체크포인트 경로(<code>%LOCALAPPDATA%\EDarch_checkpoints\EDarch_ckpt.pt</code>)와 Stage 2 기본 체크포인트 경로(<code>EDarch_grpo_ckpt.pt</code>)를 반환합니다.</td>
+            </tr>
+            <tr>
+              <td><code>get_venv_python</code><br/><code>is_running_in_venv</code></td>
+              <td><code>(venv_dir: Path) -&gt; Path | bool</code></td>
+              <td>OS별 가상환경 파이썬 실행 파일 경로(<code>Scripts/python.exe</code> 또는 <code>bin/python</code>)를 계산하고 현재 <code>sys.prefix</code>가 목표 가상환경과 일치하는지 확인합니다.</td>
+            </tr>
+            <tr>
+              <td><code>_probe_torch_backend</code></td>
+              <td><code>(python_exe: Path) -&gt; str | None</code></td>
+              <td>서브프로세스로 대상 파이썬에서 <code>import torch, torchaudio, soundfile, sentencepiece</code> 및 <code>torch.version.cuda</code> 존재 여부를 점검하여 <code>"cuda"</code>, <code>"cpu"</code> 또는 <code>None</code>(미설치)을 반환합니다.</td>
+            </tr>
+            <tr>
+              <td><code>ensure_venv_and_reexec</code></td>
+              <td><code>(script_path, venv_dir, torch_index_url, cpu_only, reinstall, no_venv) -&gt; None</code></td>
+              <td>가상환경이 없으면 <code>python -m venv</code>로 생성하고, 필수 패키지 미설치 또는 CUDA/CPU 백엔드 불일치 감지 시 <code>pip install</code>로 <code>requirements.txt</code>를 자동 설치한 뒤, 환경변수 <code>EDARCH_REEXEC="1"</code>을 주입하여 가상환경 파이썬으로 현재 스크립트를 재실행합니다.</td>
+            </tr>
+            <tr>
+              <td><code>setup_device</code></td>
+              <td><code>(cpu_only: bool, seed: int, tag: str = "EDarch") -&gt; torch.device</code></td>
+              <td><code>random</code>과 <code>torch</code> 난수 시드를 고정하고, CUDA 사용 가능 시 <code>allow_tf32 = True</code> 및 <code>set_float32_matmul_precision("high")</code>를 활성화하여 GPU 디바이스를 반환합니다.</td>
+            </tr>
+            <tr>
+              <td><code>atomic_torch_save</code></td>
+              <td><code>(payload: Mapping, save_path: Path, max_retries: int = 5) -&gt; None</code></td>
+              <td>저장 중 프로세스 중단이나 Windows 파일 잠금(<code>PermissionError</code>)으로 파일이 손상되는 것을 막기 위해 <code>.tmp</code> 임시 파일에 먼저 <code>torch.save()</code>를 수행한 뒤 지수 백오프(<code>0.1 * 2^attempt</code>초) 재시도와 함께 <code>os.replace()</code>로 원자적 교체를 수행합니다.</td>
+            </tr>
+            <tr>
+              <td><code>add_env_cli_args</code></td>
+              <td><code>(parser: ArgumentParser, include_seed: bool = True) -&gt; None</code></td>
+              <td>5개 실행 스크립트 파서에 공통 인자(<code>--venv-dir</code>, <code>--no-venv</code>, <code>--torch-index-url</code>, <code>--cpu</code>, <code>--reinstall</code>, 선택적 <code>--seed</code>)를 일괄 등록합니다.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="mod-cli" class="module-card boot">
+        <div class="module-header">
+          <h3>libs/cli.py</h3>
+          <span class="badge badge-emerald">Pure Stdlib CLI Builders (422 lines)</span>
+        </div>
+        <div class="meta-row">
+          <div class="meta-item"><strong>역할</strong>PyTorch 로드 이전 부트스트랩 단계에서 즉시 동작하는 5종 실행 스크립트 전용 <code>ArgumentParser</code> 팩토리</div>
+          <div class="meta-item"><strong>참조 모듈</strong><code>libs.env</code></div>
+        </div>
+        <table>
+          <thead>
+            <tr><th>함수명</th><th>시그니처</th><th>작동 원리 및 상세 설명</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>build_preprocess_datasets_parser</code></td>
+              <td><code>() -&gt; argparse.ArgumentParser</code></td>
+              <td>71693/71379 데이터셋 경로, 분할(<code>both/train/val</code>), 코덱(<code>mimi/mini</code>), 71693 한국어 음성 모드(<code>mms/text-only/edge-tts/skip</code>), 정렬 방식(<code>auto/energy/ctc/whisper/uniform</code>), 윈도우 크기 및 병렬 I/O 스레드 인자를 정의합니다.</td>
+            </tr>
+            <tr>
+              <td><code>build_train_parser</code></td>
+              <td><code>() -&gt; argparse.ArgumentParser</code></td>
+              <td>Stage 1 SFT용 모델 프리셋(<code>1b/2b</code>), 체크포인트 초기화/재개, 옵티마이저(<code>adamw/adamw8bit/paged_adamw8bit</code>), <code>--bf16-weights</code>, Plateau 학습률 감쇠 인자(<code>--lr-patience</code>, <code>--lr-epoch-patience</code>, <code>--lr-factor</code> 등), CFG 드롭아웃 인자를 정의합니다.</td>
+            </tr>
+            <tr>
+              <td><code>build_grpo_parser</code></td>
+              <td><code>() -&gt; argparse.ArgumentParser</code></td>
+              <td>Stage 2 GRPO 강화학습용 롤아웃 그룹 크기(<code>--group-size</code>), PPO 클리핑(<code>--clip-eps</code>), KL 계수(<code>--kl-coef</code>), 기준 모델 디바이스(<code>--ref-device</code>), 샘플링 온도/Top-k, 보상 가중치(BLEU/LAAL/Audio/Min-wait) 및 최적화 인자를 정의합니다.</td>
+            </tr>
+            <tr>
+              <td><code>build_infer_parser</code></td>
+              <td><code>() -&gt; argparse.ArgumentParser</code></td>
+              <td>실시간 스트리밍 추론용 체크포인트, 외부 Mimi 코덱, SentencePiece 모델, 입출력 WAV 경로, 무음 꼬리 최대 길이(<code>--max-tail-sec</code>), EOS 후 추가 플러시 프레임(<code>--eos-tail-frames</code>), CFG 계수 및 화자 유사도 구간(<code>--sim-bin</code>) 인자를 정의합니다.</td>
+            </tr>
+            <tr>
+              <td><code>build_verify_parser</code></td>
+              <td><code>() -&gt; argparse.ArgumentParser</code></td>
+              <td><code>all</code>, <code>tokenizer</code>, <code>model</code>, <code>train-tokenizer</code> 4개 서브커맨드를 가지는 검증 및 토크나이저 단독 학습용 파서를 생성합니다.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="mod-config" class="module-card boot">
+        <div class="module-header">
+          <h3>libs/config.py</h3>
+          <span class="badge badge-emerald">Model &amp; Codec Configuration (131 lines)</span>
+        </div>
+        <div class="meta-row">
+          <div class="meta-item"><strong>역할</strong>EDarch 멀티스트림 트랜스포머, Depformer, 코덱, 어휘 및 음향 딜레이 규격을 정의하는 데이터클래스</div>
+          <div class="meta-item"><strong>주요 클래스</strong><code>EDarchConfig</code></div>
+        </div>
+        <table>
+          <thead>
+            <tr><th>메서드 / 프로퍼티</th><th>시그니처</th><th>작동 원리 및 상세 설명</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>EDarchConfig.__post_init__</code></td>
+              <td><code>() -&gt; None</code></td>
+              <td><code>source_lang == "en"</code> 및 <code>target_lang == "ko"</code> 여부를 검증하여 영→한 번역 방향만 허용합니다.</td>
+            </tr>
+            <tr>
+              <td><code>n_q</code> / <code>dep_q</code> / <code>total_streams</code></td>
+              <td><code>@property -&gt; int</code></td>
+              <td><code>dep_q = Q</code>(단일 오디오 스트림 코드북 수), <code>n_q = 2Q</code>(타깃+소스 전체 오디오 코드북 수), <code>total_streams = 1 + 2Q</code>(텍스트 1 + 오디오 2Q)를 계산합니다.</td>
+            </tr>
+            <tr>
+              <td><code>audio_bos_id</code> / <code>text_bos_id</code></td>
+              <td><code>@property -&gt; int</code></td>
+              <td>임베딩 테이블의 마지막 인덱스인 <code>audio_card(2048)</code>와 <code>text_card(32000)</code>를 각각 오디오 및 텍스트 스트림의 시작(BOS) 토큰 ID로 반환합니다.</td>
+            </tr>
+            <tr>
+              <td><code>delays</code></td>
+              <td><code>@property -&gt; list[int]</code></td>
+              <td>텍스트 스트림 <code>[0]</code>과 각 오디오 스트림의 지연 리스트 <code>[0] + [1] * (Q - 1)</code> 두 개를 결합한 길이 <code>1 + 2Q</code>의 프레임 지연 리스트를 반환합니다.</td>
+            </tr>
+            <tr>
+              <td><code>EDarch_m_1b</code> / <code>EDarch_2b</code> / <code>from_preset</code></td>
+              <td><code>@classmethod -&gt; EDarchConfig</code></td>
+              <td><code>"1b"</code>(17스트림, Q=8, dim=2048, layers=16) 또는 <code>"2b"</code>(33스트림, Q=16, dim=2560, layers=24) 프리셋 인스턴스를 생성합니다.</td>
+            </tr>
+            <tr>
+              <td><code>from_dict</code></td>
+              <td><code>(raw_cfg: Mapping[str, Any]) -&gt; EDarchConfig</code></td>
+              <td>체크포인트 JSON/Dict에서 로드된 설정의 <code>codec_strides</code>(tuple 복원)와 <code>depformer_weights_schedule</code>(list 복원) 타입을 정제하여 <code>EDarchConfig</code>를 복원합니다.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- 5.3 CORE NEURAL NETWORK, CODEC & OPTIMIZER -->
+      <h3 class="subsection-title">5.3 코어 신경망·코덱·최적화 모듈 (4개 파일)</h3>
+
+      <div id="mod-layers" class="module-card core">
+        <div class="module-header">
+          <h3>libs/layers.py</h3>
+          <span class="badge badge-indigo">Neural Layers &amp; Delay Ops (484 lines)</span>
+        </div>
+        <div class="meta-row">
+          <div class="meta-item"><strong>역할</strong>트랜스포머 구성 레이어(RMSNorm, RoPE, SwiGLU, 저계수 임베딩, StepIndexed 모듈), 슬라이딩 KV 캐시, 화자 조건화 및 시퀀스 지연/역지연 연산</div>
+          <div class="meta-item"><strong>참조 모듈</strong>PyTorch (<code>torch</code>, <code>torch.nn</code>, <code>torch.nn.functional</code>)</div>
+        </div>
+        <table>
+          <thead>
+            <tr><th>클래스 / 함수명</th><th>시그니처</th><th>작동 원리 및 상세 설명</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>RMSNormFP32</code></td>
+              <td><code>(dim: int, eps: float = 1e-5)</code></td>
+              <td>BF16/FP16 혼합 정밀도 학습 중 언더플로/오버플로를 방지하기 위해 입력 텐서를 <code>float32</code>로 변환해 <code>rsqrt(mean(x^2) + eps)</code> 정규화를 수행한 뒤 원래 dtype으로 되돌려 가중치를 곱합니다.</td>
+            </tr>
+            <tr>
+              <td><code>RotaryEmbedding</code></td>
+              <td><code>(head_dim: int, max_period: float = 10000.0)</code></td>
+              <td><code>apply_rotary(q, k, offset=0)</code>에서 스트리밍 KV 캐시의 누적 위치 오프셋(<code>offset</code>)을 반영한 각도 행렬을 생성하고, 짝수·홀수 채널 쌍 <code>(x1, x2)</code>에 2차원 평면 회전 변환을 적용합니다.</td>
+            </tr>
+            <tr>
+              <td><code>SwiGLUFFN</code></td>
+              <td><code>(dim: int, hidden_dim: int)</code></td>
+              <td>바이어스 없는 3개의 선형 레이어(<code>w_gate</code>, <code>w_up</code>, <code>w_down</code>)로 <code>w_down(silu(w_gate(x)) * w_up(x))</code> 연산을 수행합니다.</td>
+            </tr>
+            <tr>
+              <td><code>LowRankScaledEmbedding</code></td>
+              <td><code>(num_embeddings, embedding_dim, zero_idx=-1, low_rank=None)</code></td>
+              <td><code>token_ids == zero_idx(-1)</code>인 패딩/마스킹 위치를 안전하게 0번 인덱스로 치환해 임베딩을 조회하고, <code>low_rank</code>가 지정된 경우 선형 투영(<code>low_rank_proj</code>)을 거친 뒤 <code>zero_idx</code> 위치의 출력 벡터를 <code>0.0</code>으로 마스킹합니다. 가중치는 <code>std = 1 / sqrt(inner_dim)</code> 정규분포로 초기화됩니다.</td>
+            </tr>
+            <tr>
+              <td><code>_build_schedule_runs</code><br/><code>_init_step_schedule</code><br/><code>_forward_step_indexed</code></td>
+              <td>내부 스케줄 헬퍼 함수</td>
+              <td>Depformer 가중치 공유 스케줄(예: <code>[0,1,2,3,4,5,6,7,8,8,...,8]</code>)에서 동일 가중치 인덱스가 연속되는 구간 <code>(start, end, weight_idx)</code>를 압축 추출합니다. 단일 스텝 추론(<code>step_idx != None</code>) 시 해당 스텝의 모듈만 실행하고, 병렬 학습(<code>step_idx == None</code>) 시 연속 구간별로 슬라이싱해 묶음 연산 후 <code>torch.cat</code>으로 결합합니다.</td>
+            </tr>
+            <tr>
+              <td><code>StepIndexedLinear</code><br/><code>StepIndexedSwiGLU</code></td>
+              <td><code>(..., schedule: Optional[list[int]] = None)</code></td>
+              <td>스케줄에서 요구하는 고유 가중치 개수만큼 <code>nn.Linear</code> 또는 <code>SwiGLUFFN</code>을 <code>nn.ModuleList</code>로 보유하고 <code>_forward_step_indexed</code>로 디스패치합니다.</td>
+            </tr>
+            <tr>
+              <td><code>LayerKVCache</code></td>
+              <td><code>@dataclass (k, v, offset: int = 0)</code></td>
+              <td>단일 트랜스포머 층의 스트리밍 Key/Value 텐서와 현재까지의 누적 시퀀스 위치(<code>offset</code>)를 보관합니다.</td>
+            </tr>
+            <tr>
+              <td><code>StreamingTransformerBlock</code></td>
+              <td><code>(dim, num_heads, dim_feedforward, use_rope, rope_max_period, max_context, step_schedule, norm_eps)</code></td>
+              <td>Pre-RMSNorm 구조의 멀티헤드 셀프 어텐션 + SwiGLU 블록입니다.
+                <ul>
+                  <li>KV 캐시가 주어지면 새 K, V를 이어붙이고 <code>max_context</code>(Temporal의 경우 1000 프레임) 초과 시 최신 <code>max_context</code> 프레임만 슬라이딩 윈도우로 유지합니다.</li>
+                  <li>전체 시퀀스 병렬 학습 시 <code>seq_len &lt;= max_context</code>이면 FlashAttention 최적화가 적용되는 <code>F.scaled_dot_product_attention(..., is_causal=True)</code>를 호출하고, 초과 시 대역 제한 인과 불리언 마스크를 생성합니다.</li>
+                </ul>
+              </td>
+            </tr>
+            <tr>
+              <td><code>StreamingTransformerStack</code></td>
+              <td><code>(num_layers, ...)</code></td>
+              <td><code>StreamingTransformerBlock</code> 리스트를 적층하며, <code>init_kv_caches()</code>로 빈 캐시 리스트를 생성합니다. 학습 중 <code>gradient_checkpointing=True</code>이고 KV 캐시를 사용하지 않을 때 <code>torch.utils.checkpoint.checkpoint(..., use_reentrant=False)</code>를 적용해 활성화 메모리를 절약합니다.</td>
+            </tr>
+            <tr>
+              <td><code>SpeakerSimilarityConditioner</code></td>
+              <td><code>(num_bins: int, out_dim: int)</code></td>
+              <td>5단계 화자 유사도 구간(<code>0: very_bad .. 4: very_good</code>)과 CFG 비조건부 추론을 위한 <code>null_idx = num_bins(5)</code>를 포함한 크기 <code>num_bins + 1</code>의 임베딩 테이블을 보유하며, 입력 구간 ID를 <code>[B, 1, D]</code> 조건 벡터로 변환합니다.</td>
+            </tr>
+            <tr>
+              <td><code>delay_sequence</code><br/><code>undelay_sequence</code></td>
+              <td>시퀀스 지연 및 역지연 함수</td>
+              <td><code>delay_sequence()</code>는 스트림별 지연값 <code>d</code>만큼 시퀀스를 우측으로 밀고 앞을 BOS 토큰(마스킹된 스트림은 <code>zero_token_id</code>)으로 채웁니다. <code>undelay_sequence()</code>는 지연된 출력 로짓을 다시 좌측으로 <code>d</code>만큼 당겨 원래 시간축으로 복원하고 유효 프레임 마스크(<code>valid_mask</code>)를 함께 반환합니다.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="mod-codec" class="module-card core">
+        <div class="module-header">
+          <h3>libs/codec.py</h3>
+          <span class="badge badge-indigo">Audio I/O &amp; Neural Codecs (340 lines)</span>
+        </div>
+        <div class="meta-row">
+          <div class="meta-item"><strong>역할</strong>부분 구간 Seek WAV 로더, 캐시형 리샘플러, 내장 인과 Split-RVQ 코덱(<code>MiniMimiCodec</code>), 외부 사전학습 Mimi 래퍼(<code>ExternalMimiCodec</code>)</div>
+          <div class="meta-item"><strong>핵심 상수</strong><code>SAMPLE_RATE = 24000</code>, <code>FRAME_RATE = 12.5</code>, <code>SAMPLES_PER_FRAME = 1920</code></div>
+        </div>
+        <table>
+          <thead>
+            <tr><th>클래스 / 함수명</th><th>시그니처</th><th>작동 원리 및 상세 설명</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>resample_wav</code></td>
+              <td><code>(wav: Tensor, orig_sr: int, target_sr: int) -&gt; Tensor</code></td>
+              <td><code>(orig_sr, target_sr, dtype, device)</code>를 키로 하는 <code>_RESAMPLER_CACHE</code>(최대 16개)에 <code>torchaudio.transforms.Resample</code> 객체를 캐싱하여 반복적인 필터 커널 재계산 없이 고속 리샘플링합니다.</td>
+            </tr>
+            <tr>
+              <td><code>load_mono_wav_24k</code></td>
+              <td><code>(wav_path, target_sr=24000, keep_channel_dim=False, start_sec=None, end_sec=None) -&gt; Tensor</code></td>
+              <td><code>soundfile.SoundFile</code>을 사용해 대용량 WAV 파일 전체를 메모리에 올리지 않고 <code>start_sec ~ end_sec</code> 구간만 디스크에서 <code>seek()</code>하여 읽은 뒤, 다채널 평균 다운믹스 및 <code>target_sr(24kHz)</code> 리샘플링을 수행합니다(실패 시 <code>torchaudio.load</code> 폴백).</td>
+            </tr>
+            <tr>
+              <td><code>CausalConv1d</code><br/><code>CausalConvTranspose1d</code></td>
+              <td>인과 합성곱 / 전치 합성곱</td>
+              <td>미래 오디오 샘플이 현재 프레임에 누수되지 않도록 <code>CausalConv1d</code>는 좌측에만 <code>kernel_size - stride</code>만큼 0 패딩을 적용하고, <code>CausalConvTranspose1d</code>는 업샘플링 출력의 우측 초과 <code>stride</code> 샘플을 잘라냅니다.</td>
+            </tr>
+            <tr>
+              <td><code>VectorQuantizerLayer</code></td>
+              <td><code>(dim: int, codebook_size: int)</code></td>
+              <td>연속 잠재 벡터와 코드북 임베딩 간의 유클리드 거리(<code>||z||^2 - 2 z·cb^T + ||cb||^2</code>)를 최소화하는 최근접 인덱스를 찾고, 역전파가 가능하도록 Straight-Through Estimator(<code>z + (quantized - z).detach()</code>)를 적용합니다.</td>
+            </tr>
+            <tr>
+              <td><code>SplitResidualVectorQuantizer</code></td>
+              <td><code>(latent_dim, vq_dim, num_codebooks, bins)</code></td>
+              <td>Mimi 코덱 아키텍처와 동일하게 첫 번째 코드북(<code>sem_vq</code>)은 독립된 의미(Semantic) 투영 분기로 양자화하고, 나머지 <code>Q-1</code>개 코드북(<code>ac_vqs</code>)은 별도의 음향(Acoustic) 투영 분기에서 잔차(Residual)를 순차 차감하며 양자화합니다.</td>
+            </tr>
+            <tr>
+              <td><code>MiniMimiCodec</code></td>
+              <td><code>(cfg: EDarchConfig)</code></td>
+              <td>외부 가중치 다운로드 없이 데모 학습 및 파이프라인 무결성 검증을 수행할 수 있는 내장 코덱입니다. 스트라이드 <code>(8, 6, 5, 4, 2)</code>의 곱인 <code>hop_length = 1920</code>(24kHz → 12.5Hz) 인과 인코더, <code>SplitResidualVectorQuantizer</code>, 인과 전치 합성곱 디코더로 구성됩니다.</td>
+            </tr>
+            <tr>
+              <td><code>ExternalMimiCodec</code></td>
+              <td><code>(cfg: EDarchConfig, model_id: str = "kyutai/mimi")</code></td>
+              <td>HuggingFace <code>transformers.MimiModel</code>(1순위) 또는 <code>moshi.models.loaders</code>(2순위 폴백)로 사전학습된 <code>kyutai/mimi</code> 가중치를 로드하고, 모델의 <code>audio_card(2048)</code>, <code>num_codebooks_per_stream(Q)</code>, <code>sample_rate(24000)</code>와의 호환성을 엄격히 검증한 뒤 동일한 <code>encode()</code>/<code>decode()</code> 인터페이스를 제공합니다.</td>
+            </tr>
+            <tr>
+              <td><code>resolve_inference_codec</code></td>
+              <td><code>(cfg, device, mimi_model_id=None, ckpt=None) -&gt; nn.Module</code></td>
+              <td>추론 시 <code>--mimi-model</code> 인자, 체크포인트 내 <code>codec_state_dict</code>(내장 코덱 복원), 또는 <code>codec_type == "external_mimi"</code> 메타데이터 순으로 판별하여 적절한 오디오 코덱을 자동 로드합니다.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="mod-model" class="module-card core">
+        <div class="module-header">
+          <h3>libs/model.py</h3>
+          <span class="badge badge-indigo">Core EDarchModel &amp; Vocab Adaptation (671 lines)</span>
+        </div>
+        <div class="meta-row">
+          <div class="meta-item"><strong>역할</strong>Temporal Transformer + Depformer 결합 멀티스트림 신경망, Stage 1 가중 손실, Stage 2 샘플링 정합 로그 확률, 한국어 어휘 어댑테이션</div>
+          <div class="meta-item"><strong>참조 모듈</strong><code>libs.config</code>, <code>libs.layers</code></div>
+        </div>
+        <table>
+          <thead>
+            <tr><th>클래스 / 함수명</th><th>시그니처</th><th>작동 원리 및 상세 설명</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>EDarchForwardOutput</code><br/><code>EDarchSequenceLogProbs</code></td>
+              <td><code>@dataclass</code></td>
+              <td>순전파 결과(시간축 복원된 텍스트·오디오 로짓 및 유효 마스크)와 GRPO 정책 평가용 시퀀스별 토큰 로그 확률 및 마스크를 담는 데이터클래스입니다.</td>
+            </tr>
+            <tr>
+              <td><code>_mask_logits_top_k_with_targets</code></td>
+              <td><code>(logits, top_k, safe_targets) -&gt; Tensor</code></td>
+              <td>로짓에 Top-k 필터링(상위 <code>k</code>개 미만은 <code>-inf</code>)을 적용하되, 롤아웃에서 실제 샘플링된 타깃 토큰(<code>safe_targets</code>)의 원래 로짓 값은 <code>scatter</code>로 보존하여 부동소수점 오차로 인해 타깃 확률이 <code>-inf</code>가 되는 현상을 방지합니다.</td>
+            </tr>
+            <tr>
+              <td><code>EDarchModel.__init__</code></td>
+              <td><code>(cfg: EDarchConfig)</code></td>
+              <td>
+                <ul>
+                  <li>Temporal 입력용 <code>text_emb</code>(1개)와 <code>audio_embs</code>(<code>2Q</code>개), 화자 조건화기 <code>speaker_cond</code>, <code>temporal_transformer</code>, <code>out_norm</code>, <code>text_linear</code>를 초기화합니다.</li>
+                  <li><code>cfg.train_on_source_audio=True</code>이면 Depformer 깊이 스텝 수 <code>train_dep_q = 2Q</code>로 확장하고 스케줄도 <code>schedule + [offset + s for s in schedule]</code>로 2배 확장합니다(추론 시에는 <code>train_dep_q = Q</code>).</li>
+                  <li>Depformer용 시간 은닉 상태 투영층 <code>depformer_in</code>, 저계수(<code>low_rank=128</code>) <code>depformer_text_emb</code> 및 <code>depformer_audio_embs</code>, <code>depformer</code> 스택, 코드북별 출력 헤드 <code>depformer_linears</code>를 초기화합니다.</li>
+                </ul>
+              </td>
+            </tr>
+            <tr>
+              <td><code>EDarchModel.load_state_dict_for_inference</code></td>
+              <td><code>(state_dict: Mapping[str, Tensor]) -&gt; None</code></td>
+              <td>Stage 1에서 <code>train_on_source_audio=True</code>(<code>2Q</code> 코드북)로 학습된 체크포인트를 추론 또는 Stage 2 정책 모델(<code>train_on_source_audio=False</code>, <code>Q</code> 코드북)에 로드할 때, 소스 오디오 보조 예측용 Depformer 가중치 인덱스를 자동으로 필터링하여 <code>strict=True</code>로 안전하게 로드합니다.</td>
+            </tr>
+            <tr>
+              <td><code>EDarchModel.forward_temporal</code></td>
+              <td><code>(seq_codes, cond_emb=None, kv_caches=None) -&gt; (z_t, text_logits)</code></td>
+              <td>텍스트 스트림과 <code>2Q</code>개 오디오 스트림의 임베딩을 모두 더하고 화자 유사도 조건 임베딩(<code>cond_emb</code>)을 가산한 뒤 <code>temporal_transformer</code>와 <code>out_norm</code>을 통과시켜 시간 은닉 상태 <code>z_t: [B, T, D]</code>와 텍스트 로짓 <code>[B, 1, T, V_text]</code>를 반환합니다.</td>
+            </tr>
+            <tr>
+              <td><code>EDarchModel.forward_depformer_parallel</code></td>
+              <td><code>(target_delayed_codes, z_t) -&gt; Tensor</code></td>
+              <td>학습 및 GRPO 로그 확률 평가 시 모든 시간 프레임 <code>T</code>와 코드북 깊이 <code>K_a</code>를 병렬 처리합니다. 각 코드북 스텝 <code>cb</code>에 대해 스케줄된 투영 <code>depformer_in[proj_idx](z_t)</code>와 직전 토큰 임베딩(<code>cb=0</code>은 현재 프레임 텍스트 토큰, <code>cb&gt;0</code>은 직전 오디오 코드북 <code>cb-1</code> 토큰)을 더하고 <code>[B * T, K_a, D_dep]</code>로 변환하여 Depformer를 한 번에 통과시킵니다.</td>
+            </tr>
+            <tr>
+              <td><code>EDarchModel.forward_depformer_single_step</code></td>
+              <td><code>(cb_index, prev_token, z_t_step, dep_kv_caches) -&gt; Tensor</code></td>
+              <td>실시간 스트리밍 추론 시 단일 시간 프레임 내에서 <code>dep_kv_caches</code>를 유지하며 <code>cb_index = 0 .. Q-1</code> 순서로 한 스텝씩 타깃 오디오 코드북 로짓을 생성합니다.</td>
+            </tr>
+            <tr>
+              <td><code>EDarchModel._forward_delayed</code><br/><code>EDarchModel.forward</code></td>
+              <td>지연 공간 순전파 및 시간축 복원 순전파</td>
+              <td><code>_forward_delayed()</code>는 입력 코드에 <code>delay_sequence()</code>와 BOS 토큰을 적용하고, 학습 시 <code>cfg_dropout_prob</code> 확률로 화자 조건을 <code>null_idx</code>로 드롭아웃한 뒤 Temporal 및 병렬 Depformer 로짓과 체인 유효 마스크(<code>dep_step_valid</code>)를 계산합니다. <code>forward()</code>는 여기에 <code>undelay_sequence()</code>를 적용해 시간축이 복원된 <code>EDarchForwardOutput</code>을 반환합니다.</td>
+            </tr>
+            <tr>
+              <td><code>EDarchModel.compute_loss</code></td>
+              <td><code>(codes, speaker_sim_bins, cfg_dropout_prob=0.1, pad_text_weight=0.5, semantic_audio_weight=10.0, source_audio_weight=0.2)</code></td>
+              <td>Stage 1 지도학습 손실을 지연 공간에서 직접 계산합니다. 텍스트 대기 토큰(<code>TEXT_PAD_ID</code>)의 과도한 지배를 막기 위해 가중치 <code>0.5</code>를 부여하고, 오디오에서는 의미 정보를 담은 첫 번째 코드북(<code>cb=0</code>)에 가중치 <code>10.0</code>, 소스 오디오 보조 코드북에 <code>0.2</code>를 부여해 정규화된 가중 Cross-Entropy 합산 손실을 반환합니다.</td>
+            </tr>
+            <tr>
+              <td><code>EDarchModel.compute_token_log_probs</code></td>
+              <td><code>(codes, speaker_sim_bins, temp_text, temp_audio, top_k_text, top_k_audio, eos_suppress_steps, cfg_coef) -&gt; EDarchSequenceLogProbs</code></td>
+              <td>Stage 2 GRPO에서 롤아웃 시점의 샘플링 조건을 정확히 재현하여 시퀀스별 토큰 로그 확률을 계산합니다. <code>cfg_coef != 1.0</code>이면 조건부/비조건부 2회 순전파 로짓을 결합하고, 원문 구간(<code>:eos_suppress_steps</code>)의 EOS 로짓을 <code>-inf</code>로 마스킹한 뒤, 온도 나눗셈과 <code>_mask_logits_top_k_with_targets()</code>를 거쳐 <code>-F.cross_entropy</code>로 정합된 로그 확률을 추출합니다.</td>
+            </tr>
+            <tr>
+              <td><code>adapt_EDarch_for_korean_vocab</code></td>
+              <td><code>(model, new_ko_vocab_size, preserve_special_tokens=True) -&gt; EDarchModel</code></td>
+              <td>사전학습된 모델의 백본(Temporal Transformer, Depformer, 오디오 임베딩)과 저계수 투영 행렬(<code>low_rank_proj</code>), 그리고 특수 토큰(<code>EOS=2</code>, <code>PAD=3</code>, <code>BOS=text_card</code>)의 학습된 벡터를 그대로 보존하면서 텍스트 임베딩(<code>text_emb</code>, <code>depformer_text_emb</code>)과 출력 헤드(<code>text_linear</code>)만 새로운 한국어 어휘 크기로 교체합니다(신규 토큰 가중치는 기존 분포의 평균·표준편차로 초기화).</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="mod-optim" class="module-card core">
+        <div class="module-header">
+          <h3>libs/optim.py</h3>
+          <span class="badge badge-indigo">AMP, 8-bit AdamW &amp; Plateau Scheduler (445 lines)</span>
+        </div>
+        <div class="meta-row">
+          <div class="meta-item"><strong>역할</strong>Stage 1·Stage 2 공통 혼합 정밀도(AMP), BF16 마스터 가중치, 8-bit/Paged AdamW 빌더, 정체 감지 결합 스케줄러, Grad Clip 스텝</div>
+          <div class="meta-item"><strong>주요 클래스</strong><code>AMPContext</code>, <code>WarmupCosinePlateauScheduler</code></div>
+        </div>
+        <table>
+          <thead>
+            <tr><th>클래스 / 함수명</th><th>시그니처</th><th>작동 원리 및 상세 설명</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>resolve_amp_context</code></td>
+              <td><code>(device: torch.device, no_amp: bool = False) -&gt; AMPContext</code></td>
+              <td>CUDA 디바이스의 네이티브 BF16 지원 여부(<code>torch.cuda.is_bf16_supported()</code>)를 확인해 BF16 지원 시 스케일러 없이 <code>torch.bfloat16</code>을, 미지원 시 GradScaler가 활성화된 <code>torch.float16</code>을 구성합니다.</td>
+            </tr>
+            <tr>
+              <td><code>apply_bf16_master_weights_if_supported</code></td>
+              <td><code>(model, device, enabled=False, tag="Train") -&gt; nn.Module</code></td>
+              <td><code>--bf16-weights</code> 옵션이 켜져 있고 GPU가 BF16을 지원하면 모델 파라미터와 그래디언트 자체를 <code>bfloat16</code>으로 유지하여 VRAM 사용량을 50% 절감합니다.</td>
+            </tr>
+            <tr>
+              <td><code>resolve_optim_type</code><br/><code>build_adamw_param_groups</code><br/><code>build_optimizer</code></td>
+              <td>옵티마이저 구성 함수</td>
+              <td><code>nn.Embedding</code> 파라미터와 1차원 파라미터(RMSNorm 가중치 등)는 <code>weight_decay=0.0</code> 그룹으로 분리합니다. <code>adamw8bit</code> 또는 <code>paged_adamw8bit</code> 선택 시 <code>bitsandbytes</code> 미설치 환경이면 자동으로 <code>pip install bitsandbytes&gt;=0.43.0</code>을 실행한 후 8-bit 옵티마이저를 생성합니다.</td>
+            </tr>
+            <tr>
+              <td><code>sanitize_optimizer_state_for_save</code><br/><code>load_optimizer_state_safely</code></td>
+              <td>옵티마이저 직렬화 및 안전 복원</td>
+              <td><code>PagedAdamW8bit</code>의 페이징된 텐서들을 재귀적으로 표준 CPU 텐서로 복제해 <code>torch.load(weights_only=True)</code> 호환성을 보장하고, 재개 시 32-bit ↔ 8-bit 포맷이 변경된 경우 충돌 없이 새 모멘텀 버퍼로 안전하게 넘어갑니다.</td>
+            </tr>
+            <tr>
+              <td><code>WarmupCosinePlateauScheduler</code></td>
+              <td><code>LRScheduler</code> 서브클래스</td>
+              <td>선형 워밍업(<code>warmup_steps</code>) + 코사인 감쇠 스케줄의 기본 배율(<code>base_ratio</code>)에 정체 감쇠 배율(<code>plateau_scale</code>, 초기값 1.0)을 곱해 학습률을 산출합니다.
+                <ul>
+                  <li><code>observe_step_metric(metric)</code>: 매 옵티마이저 스텝의 손실(<code>mode="min"</code>) 또는 보상(<code>mode="max"</code>)을 지수이동평균(EMA, <code>alpha=0.02</code>)으로 추적하여 <code>patience</code> 스텝 동안 상대 임계치(<code>threshold=1e-3</code>) 이상 개선되지 않으면 <code>plateau_scale *= factor(0.5)</code>로 학습률을 자동 감쇠하고 <code>cooldown</code> 기간을 부여합니다.</li>
+                  <li><code>observe_epoch_metric(metric)</code>: 에폭 종료 시 검증(또는 평균) 지표를 감시하여 <code>epoch_patience</code> 연속 미개선 시 동일하게 학습률을 감쇠합니다.</li>
+                </ul>
+              </td>
+            </tr>
+            <tr>
+              <td><code>step_optimizer_with_clip</code></td>
+              <td><code>(model, optimizer, scheduler, scaler, grad_clip, step_metric=None) -&gt; bool</code></td>
+              <td>GradScaler 언스케일링 → <code>clip_grad_norm_</code> → <code>optimizer.step()</code>을 수행하고, 스케일러가 Inf/NaN으로 스텝을 건너뛰지 않았을 때만(<code>stepped=True</code>) <code>scheduler.step()</code>과 <code>observe_step_metric()</code>을 호출한 뒤 <code>zero_grad(set_to_none=True)</code>로 메모리를 해제합니다.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- 5.4 TOKENIZER, ALIGNMENT & PREPROCESSING -->
+      <h3 class="subsection-title">5.4 토크나이저·정밀 정렬·전처리 파이프라인 모듈 (5개 파일)</h3>
+
+      <div id="mod-tokenizer" class="module-card prep">
+        <div class="module-header">
+          <h3>libs/tokenizer.py</h3>
+          <span class="badge badge-purple">Korean SentencePiece &amp; Corpus Extractor (524 lines)</span>
+        </div>
+        <div class="meta-row">
+          <div class="meta-item"><strong>역할</strong>한국어 NFC 정규화, 적응형 어휘 크기 재시도를 포함한 SentencePiece(<code>.model</code>) 학습기·로더, AI-Hub 71693·71379 JSON 코퍼스 추출기</div>
+          <div class="meta-item"><strong>특수 토큰 규격</strong><code>TEXT_UNK_ID=0</code>, <code>SPM_BOS_ID=1</code>, <code>TEXT_EOS_ID=2</code>, <code>TEXT_PAD_ID=3</code></div>
+        </div>
+        <table>
+          <thead>
+            <tr><th>클래스 / 함수명</th><th>시그니처</th><th>작동 원리 및 상세 설명</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>TokenizerProtocol</code></td>
+              <td><code>Protocol</code></td>
+              <td><code>EncodeAsIds</code>, <code>EncodeAsPieces</code>, <code>DecodeIds</code>, <code>GetPieceSize</code>, <code>unk_id</code>, <code>bos_id</code>, <code>eos_id</code>, <code>pad_id</code> 등 SentencePiece 호환 인터페이스를 정의합니다.</td>
+            </tr>
+            <tr>
+              <td><code>normalize_korean_text</code><br/><code>clean_transcript_text</code></td>
+              <td><code>(text: Any) -&gt; str</code></td>
+              <td>한글 자모를 완성형(NFC)으로 정규화하고 연속 공백을 정리하며, 전사문의 노이즈 접두어(<code>##</code>, <code>**</code>, <code>//</code>)와 빈 마커(<code>"-"</code>, <code>"n/a"</code>, <code>"null"</code> 등)를 제거합니다.</td>
+            </tr>
+            <tr>
+              <td><code>resolve_spm_model_path</code><br/><code>load_korean_tokenizer</code></td>
+              <td><code>(path: Path | str) -&gt; Path | TokenizerProtocol</code></td>
+              <td>레거시 <code>.json</code> 토크나이저 파일을 거부하고 바이너리 헤더를 검사한 뒤 <code>spm.SentencePieceProcessor</code>로 <code>.model</code> 파일을 로드합니다.</td>
+            </tr>
+            <tr>
+              <td><code>train_korean_sentencepiece</code></td>
+              <td><code>(sentences, output_model_path, vocab_size=32000, character_coverage=0.9995, model_type="unigram", byte_fallback=True) -&gt; Path</code></td>
+              <td>수집된 한국어 코퍼스의 고유 글자 수와 문장 수를 바탕으로 초기 어휘 크기를 산정하고 <code>spm.SentencePieceTrainer.Train()</code>을 실행합니다. 소규모 코퍼스에서 <code>"Vocabulary size too high"</code> 또는 <code>"smaller than required_chars"</code> 오류가 발생하면 에러 메시지의 정규식 힌트를 파싱해 어휘 크기를 자동 조정하며 최대 12회 적응형 재시도를 수행합니다. 학습 완료 후 특수 토큰 ID가 <code>(0, 1, 2, 3)</code>인지 검증합니다.</td>
+            </tr>
+            <tr>
+              <td><code>parse_hhmmss</code><br/><code>normalize_record_keys</code><br/><code>extract_json_records</code><br/><code>is_71693_record</code><br/><code>classify_71379_accent</code></td>
+              <td>AI-Hub JSON 스키마 파싱 유틸리티</td>
+              <td><code>HH:MM:SS.sss</code> 타임스탬프를 초(float)로 변환하고, UTF-8 BOM이 포함된 JSON 키를 정규화하며, 71693 학술대회 레코드 여부와 71379 방송콘텐츠의 영어 억양(<code>"us"</code> / <code>"uk"</code>, 스페인어·러시아어 제외)을 판별합니다.</td>
+            </tr>
+            <tr>
+              <td><code>extract_korean_sentences_from_path</code><br/><code>train_spm_tokenizer_from_cli</code><br/><code>run_tokenizer_self_test</code></td>
+              <td>코퍼스 추출, CLI 학습 및 자체 검증</td>
+              <td>텍스트 파일이나 71693·71379 JSON 디렉터리에서 비식별화(<code>"O"</code>) 샘플을 제외한 유효 한국어 문장을 중복 없이 추출해 토크나이저를 학습하고, 미등록 한자·이모지·숫자가 포함된 테스트 문장의 무손실(<code>TEXT_UNK_ID</code> 미발생) 복원을 검증합니다.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="mod-alignment" class="module-card prep">
+        <div class="module-header">
+          <h3>libs/alignment.py</h3>
+          <span class="badge badge-purple">Inner Monologue Alignment &amp; WavLM Similarity (564 lines)</span>
+        </div>
+        <div class="meta-row">
+          <div class="meta-item"><strong>역할</strong>타깃 한국어 음성-텍스트(Inner Monologue) 프레임 정렬 엔진(Energy VAD / Whisper / 벡터화 CTC Viterbi) 및 WavLM 화자 유사도 양자화기</div>
+          <div class="meta-item"><strong>참조 모듈</strong><code>libs.codec</code> (<code>FRAME_RATE</code>, <code>SAMPLE_RATE</code>, <code>SAMPLES_PER_FRAME</code>, <code>resample_wav</code>)</div>
+        </div>
+        <table>
+          <thead>
+            <tr><th>클래스 / 함수명</th><th>시그니처</th><th>작동 원리 및 상세 설명</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>WordTimestamp</code></td>
+              <td><code>@dataclass (text, start_sec, end_sec)</code></td>
+              <td>단어 또는 음절 조각의 시작·종료 시각(초)을 담는 데이터클래스입니다.</td>
+            </tr>
+            <tr>
+              <td><code>_compute_subword_weights</code></td>
+              <td><code>(ko_token_ids, token_pieces=None) -&gt; List[float]</code></td>
+              <td>SentencePiece 조각에서 공백 마커(<code>\u2581</code>)를 제거한 실제 음절 글자 수에 비례하도록 각 토큰의 상대 발화 길이 가중치를 계산합니다.</td>
+            </tr>
+            <tr>
+              <td><code>align_tokens_by_acoustic_energy</code></td>
+              <td><code>(ko_wav_24k, ko_token_ids, token_pieces=None, silence_db=-35.0, energy_gamma=0.6) -&gt; List[int]</code></td>
+              <td>24kHz 한국어 파형을 80ms(1,920샘플) 프레임으로 나누어 프레임별 RMS 에너지를 구하고, 피크 대비 <code>-35dB</code> 임계값으로 실제 유성음 시작(<code>onset_frame</code>)과 끝(<code>offset_frame</code>)을 탐지합니다. 유성음 구간의 감마 압축 활동도 누적분포(<code>cum_end</code>)에 서브워드 누적 가중치를 <code>torch.searchsorted</code>로 매핑하여 각 토큰의 발화 프레임을 결정합니다.</td>
+            </tr>
+            <tr>
+              <td><code>_parse_timestamp_items</code><br/><code>align_tokens_with_timestamps</code></td>
+              <td>외부 타임스탬프 → 서브워드 프레임 보간</td>
+              <td>외부 정렬기(Whisper, CTC 또는 커스텀 훅)가 반환한 다양한 타임스탬프 포맷을 <code>WordTimestamp</code> 리스트로 정규화하고, 단어 구간 내부의 글자 수 누적 비율에 맞춰 각 SentencePiece 서브워드 토큰의 시작 프레임 인덱스를 선형 보간합니다.</td>
+            </tr>
+            <tr>
+              <td><code>compute_aligned_token_placement</code></td>
+              <td><code>(ko_text, ko_wav_24k, ko_token_ids, en_end_frame, prev_audio_end_frame, last_token_frame, align_mode, ...) -&gt; (audio_start_sample, token_positions, cur_last)</code></td>
+              <td>동시통역 인과 제약의 핵심 함수입니다:
+                <ol>
+                  <li>타깃 한국어 오디오는 반드시 원문 영어 발화가 끝난 시점(<code>en_end_frame</code>)과 직전 한국어 오디오 종료 시점(<code>prev_audio_end_frame</code>) 이후인 <code>audio_floor</code>부터 시작하도록 고정합니다.</li>
+                  <li>선택된 정렬 모드(<code>energy</code>, <code>ctc</code>, <code>whisper</code>, <code>uniform</code>)로 구한 오디오 내 상대 프레임 <code>r_f</code>에서 <code>monologue_lead_frames</code>(기본 1프레임)를 빼서 텍스트 토큰이 음성보다 살짝 앞서 출력되도록 배치합니다.</li>
+                  <li>토큰 간 엄격한 단조 증가(1프레임당 최대 1토큰, <code>rel_tok[i] &gt;= rel_tok[i-1] + 1</code>)와 오디오 길이 내 오버플로 역방향 보정을 수행하여 최종 오디오 시작 샘플 위치와 <code>(frame_pos, token_id)</code> 리스트를 반환합니다.</li>
+                </ol>
+              </td>
+            </tr>
+            <tr>
+              <td><code>_viterbi_ctc_forced_align</code><br/><code>build_hf_ctc_forced_align_fn</code></td>
+              <td>벡터화 CTC Viterbi 강제 정렬기</td>
+              <td>HuggingFace 한국어 Wav2Vec2/MMS CTC 모델로 프레임별 로그 확률을 추출하고, 정답 음절 시퀀스 사이에 blank 토큰을 삽입한 확장 상태 공간(<code>2N + 1</code>)에서 동일 상태 유지(<code>c0</code>), 직전 상태 전이(<code>c1</code>), 서로 다른 음절 간 blank 건너뛰기(<code>c2</code>)를 PyTorch 벡터 연산으로 DP 테이블에 채운 뒤 역추적하여 음절별 정확한 시작·종료 시각을 반환합니다.</td>
+            </tr>
+            <tr>
+              <td><code>build_hf_whisper_align_fn</code><br/><code>build_hf_wavlm_sim_bin_fn</code></td>
+              <td>Whisper 단어 정렬기 및 WavLM 화자 유사도 계산기</td>
+              <td>Whisper ASR 파이프라인(<code>return_timestamps="word"</code>) 래퍼와, WavLM X-Vector 임베딩 간 코사인 유사도(<code>0.50 ~ 0.90</code> 구간)를 <code>0 .. num_speaker_sim_bins-1</code> 정수 구간으로 양자화하는 함수를 생성합니다.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="mod-prep-common" class="module-card prep">
+        <div class="module-header">
+          <h3>libs/preprocessing_common.py</h3>
+          <span class="badge badge-purple">Common Preprocessing Core &amp; Timeline Assembler (878 lines)</span>
+        </div>
+        <div class="meta-row">
+          <div class="meta-item"><strong>역할</strong>발화 데이터클래스, 고속 디렉터리 스캐너, 한국어 연음 로마자 변환 및 MMS/Edge TTS, 인과 오버랩 Mimi 인코딩, 멀티스트림 타임라인 조립, 이진 분할 윈도우 트리 인덱싱</div>
+          <div class="meta-item"><strong>참조 모듈</strong><code>libs.codec</code>, <code>libs.env</code>, <code>libs.tokenizer</code></div>
+        </div>
+        <table>
+          <thead>
+            <tr><th>클래스 / 함수명</th><th>시그니처</th><th>작동 원리 및 상세 설명</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>UtteranceSpan</code><br/><code>BroadcastUtterance71379</code></td>
+              <td><code>@dataclass(slots=True)</code></td>
+              <td>수십만 개 발화 인스턴스 생성 시 메모리 오버헤드를 최소화하기 위해 <code>slots=True</code>로 정의된 71693 학술대회 발화 및 71379 방송콘텐츠 발화 구조체입니다.</td>
+            </tr>
+            <tr>
+              <td><code>batched_pool_map</code><br/><code>interleave_lists</code><br/><code>fast_scandir_files</code></td>
+              <td>대용량 I/O 유틸리티</td>
+              <td><code>batched_pool_map()</code>은 <code>ThreadPoolExecutor</code>에 수십만 개 Future가 한꺼번에 등록되어 RAM이 폭증하는 것을 막기 위해 고정 청크(4,096개) 단위로 끊어 스트리밍 매핑합니다. <code>fast_scandir_files()</code>는 <code>Path.rglob</code> 대신 <code>os.scandir</code> 반복 스택과 문자열 경로만 사용해 수십만 개의 WAV/JSON 파일을 초고속 인덱싱합니다. <code>interleave_lists()</code>는 여러 도메인·카테고리 파일들을 라운드로빈으로 교차 배치합니다.</td>
+            </tr>
+            <tr>
+              <td><code>romanize_korean_for_mms</code><br/><code>split_long_korean_text</code><br/><code>build_mms_korean_tts_fn</code><br/><code>build_edge_korean_tts_fn</code></td>
+              <td>한국어 TTS 합성 파이프라인</td>
+              <td>
+                <ul>
+                  <li><code>romanize_korean_for_mms()</code>: 한글 음절을 초·중·종성 인덱스로 분해하고 다음 음절이 초성 <code>ㅇ</code>으로 시작할 때 25종 받침의 연음 전이(예: <code>한국어 -&gt; han-gu-geo</code>)를 적용하여 <code>facebook/mms-tts-kor</code> 전용 25자 uroman 문자열로 변환합니다.</li>
+                  <li><code>build_mms_korean_tts_fn()</code>: VITS HiFi-GAN 디코더의 VRAM 스파이크를 막기 위해 140자 이하 절 단위로 분할 합성한 뒤 24kHz 파형으로 이어붙이고 피크 정규화를 수행합니다.</li>
+                  <li><code>build_edge_korean_tts_fn()</code>: 화자 성별(<code>gender</code>)에 맞춰 남/여 Neural 음성을 선택하고 SHA-1 해시 기반 디스크 MP3 캐시를 사용해 중복 합성을 방지합니다.</li>
+                </ul>
+              </td>
+            </tr>
+            <tr>
+              <td><code>parse_71379_scene_and_seq</code><br/><code>mark_71693_segment_breaks</code><br/><code>mark_71379_segment_breaks</code><br/><code>slice_71693_windows</code><br/><code>slice_71379_windows</code></td>
+              <td>세그먼트 단절 감지 및 에피소드 윈도우 슬라이서</td>
+              <td>미번역 누락 구간, 발화 순번 불연속, 화자 ID 변경, 성우 성별 변경이 발생한 지점에 <code>segment_break = True</code>를 마킹하고, 연속된 발화들을 최대 휴지기(<code>max_gap_sec=8.0</code>)와 목표 윈도우 길이(<code>target_window_sec=35.0</code>)에 맞춰 스트리밍 에피소드 단위로 분할합니다.</td>
+            </tr>
+            <tr>
+              <td><code>extract_prompt_24k_from_file</code><br/><code>resolve_default_sim_bin</code></td>
+              <td>참조 화자 프롬프트 추출 및 기본 화자 유사도 구간 결정</td>
+              <td>1시간 분량의 학술대회 강의 WAV 전체를 읽지 않고 앞부분 발화 구간만 부분 Seek하여 10초 분량의 참조 화자 음성을 추출합니다. WavLM 미사용 시 음성 출처(<code>cloned_tts/text-only -&gt; 4</code>, <code>edge-tts -&gt; 2</code>, <code>mms -&gt; 1</code>, <code>real_pair -&gt; 단독 학습 시 4 / 혼합 시 성별 일치 1·불일치 0</code>)에 따라 일관된 <code>sim_bin</code>을 부여합니다.</td>
+            </tr>
+            <tr>
+              <td><code>encode_mimi_timeline</code><br/><code>assemble_multistream_example</code><br/><code>save_training_example_pt</code></td>
+              <td>인과 오버랩 Mimi 인코딩 및 멀티스트림 텐서 조립기</td>
+              <td><code>encode_mimi_timeline()</code>은 긴 오디오 타임라인을 1,024프레임 청크로 나누되 앞쪽에 64프레임의 인과 컨텍스트 오버랩을 붙여 Mimi 코덱으로 인코딩한 뒤 오버랩 구간을 잘라내어 경계 아티팩트를 제거합니다. <code>assemble_multistream_example()</code>은 한국어 텍스트 스트림(<code>[1, T]</code>), 타깃 한국어 오디오 코드(<code>[Q, T]</code>, <code>text-only</code> 모드는 <code>-1</code> 마스킹), 소스 영어 오디오 코드(<code>[Q, T]</code>)를 결합해 <code>codes: [1+2Q, T]</code>와 Stage 2용 발화 경계 메타데이터를 생성하고 <code>save_training_example_pt()</code>로 원자적 저장합니다.</td>
+            </tr>
+            <tr>
+              <td><code>index_existing_window_trees</code><br/><code>count_completed_window_tree</code></td>
+              <td>이진 분할 윈도우 트리 인덱싱 및 이어하기 검증</td>
+              <td>초과 길이로 인해 <code>_w0000_p0</code>, <code>_w0000_p1</code> 등으로 재귀 분할 저장된 <code>.pt</code> 파일들의 조상 노드와 리프 노드를 추적하여, 중단 후 재실행 시 하위 리프가 모두 완성된 윈도우 트리는 오디오 로드나 TTS 합성 없이 즉시 건너뛰도록 지원합니다.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="mod-dataset-parsing" class="module-card prep">
+        <div class="module-header">
+          <h3>libs/dataset_parsing.py</h3>
+          <span class="badge badge-purple">AI-Hub Directory Discovery &amp; Parallel JSON Parser (577 lines)</span>
+        </div>
+        <div class="meta-row">
+          <div class="meta-item"><strong>역할</strong>AI-Hub 71693·71379 표준 Training/Validation 폴더 자동 탐색 및 저메모리 멀티스레드 JSON 파싱</div>
+          <div class="meta-item"><strong>참조 모듈</strong><code>libs.preprocessing_common</code>, <code>libs.tokenizer</code></div>
+        </div>
+        <table>
+          <thead>
+            <tr><th>클래스 / 함수명</th><th>시그니처</th><th>작동 원리 및 상세 설명</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>SplitLayout71693</code><br/><code>SplitLayout71379</code></td>
+              <td><code>@dataclass</code></td>
+              <td>단일 분할(<code>train</code> 또는 <code>val</code>)에 속한 원천 WAV 폴더 리스트와 라벨링 JSON 폴더 리스트를 묶어 관리합니다.</td>
+            </tr>
+            <tr>
+              <td><code>discover_71693_splits</code><br/><code>discover_71379_splits</code></td>
+              <td>폴더 구조 자동 탐색기</td>
+              <td>루트 경로 하위에서 AI-Hub 표준 구조(<code>Training/01.원천데이터</code>, <code>02.라벨링데이터</code>, <code>Validation/...</code>, <code>Sublabel/SbL/1.한국어</code>)를 자동 인식하며, 71379의 경우 카테고리 필터(<code>--categories</code>)와 폴더명(<code>발화녹음</code>, <code>음성전사</code>, <code>통번역</code>)을 분류합니다. 표준 하위 폴더가 없으면 단일 디렉터리 폴백 레이아웃을 구성합니다.</td>
+            </tr>
+            <tr>
+              <td><code>parse_71693_split</code><br/><code>extract_sublabel_korean_sentences</code></td>
+              <td>71693 학술대회 및 Sublabel 병렬 파서</td>
+              <td>도메인별 JSON 파일들을 라운드로빈 교차(<code>interleave_lists</code>)하여 편향을 방지하고, <code>batched_pool_map</code>으로 병렬 파싱하여 강의 파일명(<code>file_name</code>)별로 시간순 정렬된 <code>UtteranceSpan</code> 리스트를 생성합니다.</td>
+            </tr>
+            <tr>
+              <td><code>parse_71379_split</code></td>
+              <td>71379 방송콘텐츠 2단계 슬림 튜플 파서</td>
+              <td>수십만 개의 통번역 JSON과 음성전사(STT) JSON을 한꺼번에 dict로 메모리에 올리지 않고, 1단계에서 통번역 JSON으로부터 필수 10개 필드만 담은 가벼운 튜플(<code>_SlimTransTuple</code>)과 필요한 STT 파일 스템만 추출한 뒤, 2단계에서 실제 매칭되는 STT JSON만 선택적으로 읽어 병합함으로써 RAM 피크를 획기적으로 줄입니다.</td>
+            </tr>
+            <tr>
+              <td><code>parse_single_split</code></td>
+              <td><code>(sp_name, ly93_map, ly79_map, args) -&gt; (g93, g79)</code></td>
+              <td><code>train</code>과 <code>val</code>을 동시에 파싱하지 않고 현재 처리할 단일 분할만 메모리에 로드하여 반환합니다.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="mod-dataset-builder" class="module-card prep">
+        <div class="module-header">
+          <h3>libs/dataset_builder.py</h3>
+          <span class="badge badge-purple">Dataset .pt Builder &amp; Verifier (972 lines)</span>
+        </div>
+        <div class="meta-row">
+          <div class="meta-item"><strong>역할</strong>파싱된 71693·71379 발화 그룹을 이진 분할 큐와 정밀 정렬을 거쳐 <code>.pt</code>로 변환하고 Stage 1·Stage 2 로더로 무결성을 검증하는 통합 전처리 엔진</div>
+          <div class="meta-item"><strong>참조 모듈</strong><code>alignment</code>, <code>codec</code>, <code>config</code>, <code>dataset_parsing</code>, <code>env</code>, <code>preprocessing_common</code>, <code>tokenizer</code>, (지연) <code>training</code>, <code>grpo_rollout</code></div>
+        </div>
+        <table>
+          <thead>
+            <tr><th>함수명</th><th>시그니처</th><th>작동 원리 및 상세 설명</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>ensure_preprocess_optional_packages</code><br/><code>_maybe_release_memory</code></td>
+              <td>패키지 자동 설치 및 주기적 메모리 해제</td>
+              <td>선택된 옵션에 따라 <code>transformers</code>, <code>huggingface_hub</code>, <code>edge-tts</code>를 자동 설치하고, 100개 샘플 저장마다 <code>gc.collect()</code> 및 <code>torch.cuda.empty_cache()</code>를 호출해 장시간 전처리 시 메모리 누수를 방지합니다.</td>
+            </tr>
+            <tr>
+              <td><code>process_71693_to_pt</code></td>
+              <td>71693 학술대회 → <code>.pt</code> 변환기</td>
+              <td>
+                <ol>
+                  <li>강의별 발화 리스트를 <code>slice_71693_windows()</code>로 슬라이싱하고, 이미 완성된 윈도우 트리는 즉시 건너뜁니다.</li>
+                  <li>윈도우 내 각 발화에 대해 TTS 캐시(<code>tts_cache</code>)를 유지하며 한국어 음성을 합성(또는 <code>text-only</code> 시 무음 생성)하고 <code>compute_aligned_token_placement()</code>로 정렬합니다.</li>
+                  <li>예상 총 프레임(<code>est_total_frames</code>)이 <code>cfg.context_frames(1000)</code>를 초과하면 발화 리스트를 이진 분할하여 <code>deque</code> 앞에 <code>_p0</code>, <code>_p1</code>로 넣습니다(이때 <code>tts_cache</code> 덕분에 분할 후에도 TTS 재합성이 발생하지 않습니다).</li>
+                  <li>원천 강의 WAV에서 해당 윈도우 시간 구간만 <code>load_mono_wav_24k(..., start_sec, end_sec)</code>로 부분 Seek 로드한 뒤 <code>assemble_multistream_example()</code>과 <code>save_training_example_pt()</code>로 저장합니다.</li>
+                </ol>
+              </td>
+            </tr>
+            <tr>
+              <td><code>process_71379_to_pt</code></td>
+              <td>71379 방송콘텐츠 → <code>.pt</code> 변환기</td>
+              <td>실제 한국어 원화자 WAV와 영어 성우 더빙 WAV 쌍을 고속 인덱싱하고, 씬 그룹별 윈도우 내 발화들을 배치합니다. 이전 한국어 통역이 길어졌을 때 다음 영어 발화가 최대 <code>max_overlap_sec(4.0초)</code>까지만 겹치도록 실제 동시통역 타임라인을 구성하며, 동일하게 <code>context_frames</code> 초과 시 <code>clip_cache</code>를 재활용해 이진 분할 저장합니다.</td>
+            </tr>
+            <tr>
+              <td><code>verify_preprocessed_split</code></td>
+              <td><code>(split_dir: Path, cfg: EDarchConfig) -&gt; Tuple[int, int]</code></td>
+              <td>생성된 분할 폴더를 Stage 1 <code>PreprocessedPtDataset</code>과 Stage 2 <code>GRPOPromptDataset</code>으로 각각 인스턴스화하여 첫·중간·마지막 샘플의 텐서 차원과 토큰 범위를 검증합니다.</td>
+            </tr>
+            <tr>
+              <td><code>run_preprocess_datasets</code></td>
+              <td><code>(args: argparse.Namespace) -&gt; None</code></td>
+              <td>전처리 전체 오케스트레이터입니다. 디렉터리 탐색 → 첫 분할 파싱 → 토크나이저 자동 학습(미존재 시) → 코덱·TTS·정렬기·WavLM 초기화 → 분할별 순차 전처리 및 메모리 해제 → 데이터셋 로더 검증 → 실행 명령어가 담긴 <code>preprocessing_manifest.json</code> 저장까지 전 과정을 총괄합니다.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- 5.5 TRAINING, GRPO & STREAMING -->
+      <h3 class="subsection-title">5.5 Stage 1 지도학습·Stage 2 GRPO 강화학습·스트리밍 추론 모듈 (4개 파일)</h3>
+
+      <div id="mod-training" class="module-card train">
+        <div class="module-header">
+          <h3>libs/training.py</h3>
+          <span class="badge badge-rose">Stage 1 SFT Dataset &amp; Training Loop (602 lines)</span>
+        </div>
+        <div class="meta-row">
+          <div class="meta-item"><strong>역할</strong>공통 <code>.pt</code> 검증 로더, <code>PreprocessedPtDataset</code>, 동적 패딩 콜레이터(<code>CollatePad</code>), Stage 1 검증 평가기 및 SFT 학습 루프</div>
+          <div class="meta-item"><strong>참조 모듈</strong><code>libs.codec</code>, <code>libs.config</code>, <code>libs.env</code>, <code>libs.model</code>, <code>libs.optim</code></div>
+        </div>
+        <table>
+          <thead>
+            <tr><th>클래스 / 함수명</th><th>시그니처</th><th>작동 원리 및 상세 설명</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>list_preprocessed_pt_files</code><br/><code>load_and_validate_pt_item</code></td>
+              <td>공통 <code>.pt</code> 로더 및 정합성 검증기</td>
+              <td>Stage 1과 Stage 2가 공유하는 로더로, <code>torch.load(..., weights_only=True)</code>로 샘플을 읽고 스트림 개수(<code>1 + 2Q</code>), 텍스트 토큰 범위(<code>[-1, text_card - 1]</code>), 오디오 코드북 범위(<code>[-1, audio_card - 1]</code>), 화자 유사도 구간(<code>[0, num_bins - 1]</code>)을 검증합니다.</td>
+            </tr>
+            <tr>
+              <td><code>PreprocessedPtDataset</code></td>
+              <td>Stage 1 멀티스트림 데이터셋</td>
+              <td>최초 접근 샘플에 대해 범위 검증을 수행하고, 시퀀스 길이가 <code>crop_frames</code>를 초과할 때 끝부분의 <code>TEXT_EOS_ID</code>가 잘리면 사용자에게 1회 경고를 출력한 뒤 슬라이싱하여 <code>(codes, sim_bin)</code>을 반환합니다.</td>
+            </tr>
+            <tr>
+              <td><code>CollatePad</code></td>
+              <td><code>(pad_value: int = -1)</code></td>
+              <td>배치 내 가변 길이 샘플들을 최대 프레임 길이 <code>max_T</code>에 맞춰 <code>zero_token_id(-1)</code>로 우측 패딩하여 <code>(padded_codes: [B, K, max_T], sim_bins: [B])</code>를 반환합니다.</td>
+            </tr>
+            <tr>
+              <td><code>_evaluate_sft_validation</code></td>
+              <td><code>(model, val_loader, device, amp) -&gt; dict[str, float]</code></td>
+              <td><code>@torch.no_grad()</code> 및 <code>cfg_dropout_prob=0.0</code> 상태에서 검증 데이터셋 전체의 평균 <code>val_loss</code>, <code>val_text_loss</code>, <code>val_audio_loss</code>를 계산합니다.</td>
+            </tr>
+            <tr>
+              <td><code>run_sft_training</code></td>
+              <td><code>(args: argparse.Namespace) -&gt; None</code></td>
+              <td>Stage 1 전체 학습 루프입니다.
+                <ul>
+                  <li><code>--data-dir</code>가 없으면 외부 파일 없이도 즉시 동작하는 <code>MiniMimiCodec</code> 기반 합성 데이터 데모 학습 모드로 전환합니다.</li>
+                  <li>마지막 불완전 누적 배치에서도 정확한 평균 그래디언트가 계산되도록 실제 남은 배치 수(<code>accum_denom</code>)로 손실을 나누어 역전파합니다.</li>
+                  <li>학습 중 등장한 화자 유사도 구간들의 최댓값을 <code>default_sim_bin</code>으로 체크포인트에 기록하여 이후 Stage 2 및 추론 시 학습 분포와 일치하는 화자 조건이 자동 선택되도록 합니다.</li>
+                </ul>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="mod-grpo-rollout" class="module-card train">
+        <div class="module-header">
+          <h3>libs/grpo_rollout.py</h3>
+          <span class="badge badge-rose">Stage 2 GRPO Rollout &amp; BLEU/LAAL Reward Engine (517 lines)</span>
+        </div>
+        <div class="meta-row">
+          <div class="meta-item"><strong>역할</strong>Stage 2 프롬프트 데이터셋(<code>GRPOPromptDataset</code>), 배치 병렬 스트리밍 롤아웃 생성기, Smoothed/Process BLEU 및 실시간 LAAL 지연시간 복합 보상 산출기</div>
+          <div class="meta-item"><strong>참조 모듈</strong><code>libs.config</code>, <code>libs.model</code>, <code>libs.streaming</code>, <code>libs.training</code></div>
+        </div>
+        <table>
+          <thead>
+            <tr><th>클래스 / 함수명</th><th>시그니처</th><th>작동 원리 및 상세 설명</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>GRPOPromptSample</code><br/><code>RolloutBatch</code></td>
+              <td><code>@dataclass</code></td>
+              <td>단일 프롬프트 정보(<code>src_codes</code>, <code>silence_code</code>, <code>ref_tokens</code>, 발화별 시작·종료 프레임 및 토큰 그룹, <code>sim_bin</code>)와 <code>G</code>개 병렬 스트리밍 롤아웃 결과(<code>rollout_codes: [G, 1+2Q, T_roll]</code>, 예측 토큰 리스트, 방출 프레임 인덱스, EOS 도달 여부, 유효 길이)를 담는 데이터클래스입니다.</td>
+            </tr>
+            <tr>
+              <td><code>_infer_source_span</code><br/><code>GRPOPromptDataset</code></td>
+              <td>소스 발화 구간 추론 및 프롬프트 추출</td>
+              <td>전처리 메타데이터(<code>src_start_frames</code>, <code>src_end_frames</code>, <code>ref_token_groups</code>)가 있으면 우선 사용하고, 없으면 소스 Semantic 코드북의 말미 반복 무음 구간을 역추적하여 실제 영어 발화 구간(<code>src_len &lt;= crop_src_frames</code>)과 무음 패딩용 <code>silence_code</code>를 추출합니다.</td>
+            </tr>
+            <tr>
+              <td><code>compute_smoothed_bleu</code></td>
+              <td><code>(pred_seq, ref_seq, max_order=4) -&gt; float</code></td>
+              <td>외부 라이브러리 없이 1~4-gram 정밀도와 Brevity Penalty(BP)를 계산하는 내장 Smoothed BLEU 함수입니다. 1-gram 일치가 0이면 즉시 <code>0.0</code>을 반환하고, 고차 n-gram 일치가 0일 때만 <code>smooth_eps(0.1 * 0.5^k)</code> 스무딩을 적용해 허위 점수 부여를 방지합니다.</td>
+            </tr>
+            <tr>
+              <td><code>compute_laal_latency_sec</code></td>
+              <td><code>(tok_frames, src_start_frame, src_end_frame, ref_len, frame_rate=12.5, horizon_frames=None) -&gt; float</code></td>
+              <td>Length-Adaptive Average Lagging(LAAL) 알고리즘을 12.5Hz 프레임 단위로 구현했습니다. 토큰을 하나도 생성하지 않고 침묵한 궤적에 대해서는 전체 롤아웃 길이(<code>horizon_frames - src_start_frame</code>)를 지연시간으로 부과하여 침묵 회피 전략을 차단합니다.</td>
+            </tr>
+            <tr>
+              <td><code>rollout_group_trajectories</code></td>
+              <td><code>(model, prompt, group_size, max_tail_sec, ...) -&gt; RolloutBatch</code></td>
+              <td>단일 프롬프트를 배치 크기 <code>G = group_size</code>로 복제해 <code>EDarchStreamingGenerator</code>로 병렬 스트리밍 생성합니다.
+                <ul>
+                  <li>원문 구간(<code>0 .. src_len-1</code>)에서는 <code>suppress_eos=True</code>로 조기 EOS를 막고, 이후 최대 <code>max_tail_frames</code> 동안 <code>silence_code</code>를 공급하며 모든 궤적이 EOS에 도달할 때까지 진행합니다.</li>
+                  <li>링 버퍼 지연(<code>max_delay</code>)으로 인해 아직 방출되지 않은 잔여 프레임을 마저 플러시한 뒤, 각 궤적에서 EOS가 방출된 직후 프레임부터는 타깃 텍스트·오디오 스트림을 <code>zero_token_id(-1)</code>로 마스킹하여 종료 이후 토큰이 정책 그래디언트에 영향을 주지 않도록 격리합니다.</li>
+                </ul>
+              </td>
+            </tr>
+            <tr>
+              <td><code>evaluate_rollout_group_rewards</code></td>
+              <td><code>(prompt, rollout, cfg, bleu_weight=1.0, latency_weight=0.15, audio_weight=0.10, min_wait_frames=3, ...) -&gt; (rewards, advantages, stats)</code></td>
+              <td>각 롤아웃 궤적의 동시통역 품질과 지연시간을 다각도로 평가합니다:
+                <ol>
+                  <li><strong>정확도 (<code>qual_score</code>)</strong>: SentencePiece 디코더가 제공되면 토큰 BLEU(60%)와 공백 제거 음절 문자 BLEU(40%)를 결합합니다. 또한 다중 발화 에피소드의 경우 각 발화 종료 후 1.5초 시점까지의 누적 번역문을 평가하는 <strong>Process BLEU(30%)</strong>를 결합해 발화 도중 실시간 번역을 유도합니다.</li>
+                  <li><strong>지연시간 (<code>laal_sec</code>)</strong>: <code>compute_laal_latency_sec()</code>으로 산출된 초 단위 지연시간에 <code>latency_weight</code>를 곱해 차감합니다.</li>
+                  <li><strong>조기 추측 및 비정상 종료 페널티 (<code>anti_cheat_penalty</code>)</strong>: 원문 시작 후 최소 청취 프레임(<code>min_wait_frames=3</code>, 240ms) 이전에 성급하게 방출된 토큰마다 비례 페널티를 부과하고, 빈 출력(<code>+0.50</code>) 및 EOS 미도달(<code>+0.10</code>)에 페널티를 부과합니다.</li>
+                  <li><strong>오디오 건강도 (<code>audio_health</code>)</strong>: 타깃 Semantic 오디오 코드북이 단일 토큰으로 붕괴(Mode Collapse)되지 않도록 인접 프레임 간 토큰 전이 비율(목표 25% 이상)을 보상에 반영합니다.</li>
+                  <li><strong>그룹 정규화 Advantage</strong>: <code>G</code>개 보상의 표준편차가 <code>1e-6</code> 미만이면 0 벡터를, 아니면 <code>(r - mean) / (std + 1e-5)</code>로 정규화된 우위 텐서를 반환합니다.</li>
+                </ol>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="mod-grpo" class="module-card train">
+        <div class="module-header">
+          <h3>libs/grpo.py</h3>
+          <span class="badge badge-rose">Stage 2 GRPO Policy Loss &amp; Training Loop (750 lines)</span>
+        </div>
+        <div class="meta-row">
+          <div class="meta-item"><strong>역할</strong>Clipped Surrogate 정책 경사 + Schulman k3 KL 손실 계산기, 검증 롤아웃 평가기 및 Stage 2 GRPO 강화학습 루프</div>
+          <div class="meta-item"><strong>참조 모듈</strong><code>codec</code>, <code>config</code>, <code>env</code>, <code>grpo_rollout</code>, <code>model</code>, <code>optim</code>, <code>tokenizer</code></div>
+        </div>
+        <table>
+          <thead>
+            <tr><th>함수명</th><th>시그니처</th><th>작동 원리 및 상세 설명</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>_move_seq_lp</code><br/><code>_average_metric_dicts</code></td>
+              <td>텐서 디바이스 이동 및 메트릭 평균 헬퍼</td>
+              <td><code>EDarchSequenceLogProbs</code> 내부의 4개 텐서를 분리(<code>detach</code>)하여 CPU/GPU 간 비동기 이동시키고, 스텝별 메트릭 딕셔너리들의 산술 평균을 계산합니다.</td>
+            </tr>
+            <tr>
+              <td><code>compute_grpo_loss</code></td>
+              <td><code>(policy_model, rollout_codes, sim_bins, advantages, old_lp, ref_lp, clip_eps=0.2, kl_coef=0.02, audio_pg_weight=0.15, ...) -&gt; (total_loss, metrics)</code></td>
+              <td>현재 정책 모델의 <code>compute_token_log_probs()</code>로 <code>new_lp</code>를 추출하고 텍스트와 오디오 스트림 각각에 대해 다음 수식을 계산합니다:
+                <div class="formula-box">
+                  • 중요도 비율: r_t = exp(clamp(log π_new - log π_old, -20, 20))<br/>
+                  • Clipped Surrogate PG: L_PG = - mean_g [ (1 / |T_g|) Σ_t min(r_t · A_g, clip(r_t, 1-ε, 1+ε) · A_g) ]<br/>
+                  • Schulman k3 KL 추정량: D_KL = mean_g [ (1 / |T_g|) Σ_t (exp(log π_ref - log π_new) - (log π_ref - log π_new) - 1) ]<br/>
+                  • 총 손실: L_total = L_text_PG + kl_coef · D_text_KL + audio_pg_weight · L_audio_PG + audio_kl_scale · D_audio_KL
+                </div>
+                오디오 코드북 손실에서는 Semantic 코드북(<code>cb=0</code>)에 상대 가중치 <code>5.0</code>을 부여한 뒤 평균이 1이 되도록 정규화하여 음향 코드북보다 의미 코드북의 정책 안정성을 우선시합니다.
+              </td>
+            </tr>
+            <tr>
+              <td><code>_evaluate_grpo_validation</code></td>
+              <td><code>(policy_model, val_dataset, max_prompts, args, ...) -&gt; dict[str, float]</code></td>
+              <td>검증 데이터셋의 최대 <code>max_val_prompts</code>(기본 32개) 프롬프트에 대해 스트리밍 롤아웃을 수행하여 <code>val_reward_mean</code>, <code>val_bleu_mean</code>, <code>val_laal_sec_mean</code>을 평가합니다.</td>
+            </tr>
+            <tr>
+              <td><code>run_grpo_training</code></td>
+              <td><code>(args: argparse.Namespace) -&gt; None</code></td>
+              <td>Stage 2 GRPO 전체 학습 루프입니다.
+                <ul>
+                  <li>Stage 1 체크포인트(<code>--init-from</code>) 또는 중단된 Stage 2 체크포인트(<code>--resume</code>)에서 모델을 복원하고, 기준 모델(<code>ref_model</code>)을 기본 CPU(또는 <code>--ref-device cuda</code>)에 두어 GPU VRAM 부담을 줄입니다.</li>
+                  <li>롤아웃 직후 계산한 <code>old_lp</code>와 <code>ref_lp</code>를 즉시 CPU 메모리로 오프로딩(<code>_move_seq_lp(..., cpu_dev)</code>)하여 <code>grad_accum_steps</code> 동안 GPU VRAM에 활성화 그래프가 쌓이지 않도록 설계되었습니다.</li>
+                  <li>버퍼 내 모든 프롬프트의 Advantage가 0이고 <code>kl_coef &lt;= 0</code>인 경우 불필요한 역전파를 건너뛰며, <code>WarmupCosinePlateauScheduler(mode="max")</code>로 보상이 정체될 때 학습률을 자동 감쇠합니다.</li>
+                </ul>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="mod-streaming" class="module-card train">
+        <div class="module-header">
+          <h3>libs/streaming.py</h3>
+          <span class="badge badge-rose">Real-Time 80ms Streaming Generator &amp; Bottom-Up Verification (467 lines)</span>
+        </div>
+        <div class="meta-row">
+          <div class="meta-item"><strong>역할</strong>음향 딜레이 역정렬 순환 링 버퍼를 내장한 <code>EDarchStreamingGenerator</code>, WAV 스트리밍 추론 루프, 코어 모델 전 과정 무결성 검증</div>
+          <div class="meta-item"><strong>참조 모듈</strong><code>codec</code>, <code>config</code>, <code>env</code>, <code>model</code>, <code>optim</code>, <code>tokenizer</code></div>
+        </div>
+        <table>
+          <thead>
+            <tr><th>클래스 / 함수명</th><th>시그니처</th><th>작동 원리 및 상세 설명</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>sample_top_k</code></td>
+              <td><code>(logits: Tensor, temperature: float = 0.8, top_k: int = 250) -&gt; Tensor</code></td>
+              <td><code>temperature &lt;= 0</code>이면 Greedy(<code>argmax</code>) 토큰을 반환하고, 양수이면 온도 스케일링 및 Top-k 마스킹 후 <code>F.softmax</code>와 <code>torch.multinomial</code>로 다음 토큰을 샘플링합니다.</td>
+            </tr>
+            <tr>
+              <td><code>EDarchStreamingGenerator.__init__</code><br/><code>EDarchStreamingGenerator.reset</code></td>
+              <td>스트리밍 생성기 초기화 및 리셋</td>
+              <td>
+                <ul>
+                  <li>스트림별 지연 리스트 <code>delays_list</code>의 최댓값 <code>max_delay(1)</code>로부터 순환 링 버퍼 길이 <code>ring_len = max_delay * 2 + 3 (5)</code>을 계산하고 <code>ring_cache: [B, 1+2Q, ring_len]</code>를 <code>ungenerated_token_id(-2)</code>로 초기화합니다.</li>
+                  <li>Temporal Transformer용 <code>temporal_kv</code> 캐시 리스트를 생성합니다.</li>
+                  <li><code>cfg_coef != 1.0</code>이면 화자 유사도 조건 구간(<code>cond_bins</code>)과 비조건 구간(<code>null_bins</code>)을 배치 차원으로 결합한 <code>cond_emb: [2B, 1, D]</code>를 미리 계산해 캐싱합니다.</li>
+                </ul>
+              </td>
+            </tr>
+            <tr>
+              <td><code>EDarchStreamingGenerator.step</code></td>
+              <td><code>(source_audio_tokens: Tensor, suppress_eos: Optional[bool] = None) -&gt; Optional[tuple[Tensor, Tensor]]</code></td>
+              <td>실시간 80ms 프레임 단위 생성의 핵심 메서드입니다:
+                <ol>
+                  <li><strong>소스 토큰 지연 기록</strong>: 입력 소스 프레임 <code>[B, Q, 1]</code>의 각 코드북 <code>q_idx</code>를 해당 지연 <code>d</code>만큼 미래 슬롯인 <code>w_pos = (step_offset + 1 + d) % ring_len</code>에 기록합니다.</li>
+                  <li><strong>현재 프레임 입력 구성</strong>: <code>read_pos = step_offset % ring_len</code>을 읽되, 아직 지연 오프셋에 도달하지 않은 초기 스텝(<code>step_offset &lt;= d</code>)의 스트림은 BOS 토큰(<code>initial_tokens</code>)으로 대체합니다.</li>
+                  <li><strong>Temporal 순전파 및 CFG 결합</strong>: <code>use_cfg</code>일 때 입력을 배치 2배(<code>repeat(2, 1, 1)</code>)로 확장해 <code>forward_temporal()</code>을 1회 호출하고, 출력 로짓을 절반으로 나누어 <code>uncond + cfg_coef * (cond - uncond)</code>를 적용합니다.</li>
+                  <li><strong>텍스트 토큰 샘플링</strong>: 원문 진행 중(<code>suppress_eos=True</code>)이면 <code>text_eos_id</code> 로짓을 <code>-inf</code>로 마스킹한 후 <code>sample_top_k()</code>로 텍스트 토큰을 샘플링합니다.</li>
+                  <li><strong>Depformer 깊이 순차 생성</strong>: 새 <code>dep_kv</code> 캐시를 열고 <code>cb = 0 .. Q-1</code>까지 <code>forward_depformer_single_step()</code>을 반복 호출하여 타깃 한국어 오디오 코드북 <code>Q</code>개를 순차 샘플링합니다.</li>
+                  <li><strong>타깃 토큰 기록 및 음향 딜레이 역정렬 방출</strong>: <code>step_offset</code>을 1 증가시킨 뒤 새로 생성된 텍스트·오디오 토큰을 <code>next_pos = step_offset % ring_len</code>에 기록합니다. <code>step_offset &lt;= max_delay</code>이면 아직 모든 코드북이 모이지 않았으므로 <code>None</code>을 반환하고, 이후부터는 <code>emit_base = step_offset - max_delay</code>에 각 스트림의 지연값 <code>gen_delays</code>를 더한 위치에서 토큰을 꺼내 시간축이 완벽히 정렬된 <code>(aligned_text: [B, 1], aligned_audio: [B, Q, 1])</code>을 반환합니다.</li>
+                </ol>
+              </td>
+            </tr>
+            <tr>
+              <td><code>run_streaming_inference</code></td>
+              <td><code>(args: argparse.Namespace) -&gt; None</code></td>
+              <td><code>run.py</code>에서 호출되는 End-to-End 스트리밍 추론 파이프라인입니다. 체크포인트·코덱·토크나이저·입력 WAV를 로드하고 원문 프레임 루프(<code>suppress_eos=True</code>)와 무음 꼬리 루프(<code>suppress_eos=False</code>, EOS 감지 후 <code>eos_tail_frames</code>만큼 추가 플러시)를 실행한 뒤 복원된 24kHz 한국어 음성 WAV를 저장하고 디코딩된 한국어 번역문을 콘솔에 출력합니다.</td>
+            </tr>
+            <tr>
+              <td><code>run_bottom_up_verification</code></td>
+              <td><code>(preset: str = "1b") -&gt; None</code></td>
+              <td><code>verify.py model</code>에서 호출되는 통합 무결성 테스트입니다. ① <code>EDarchModel</code> 및 <code>MiniMimiCodec</code> 초기화 → ② 가상 파형 인코딩(<code>[1, 1, 19200] -&gt; [1, Q, 10]</code>) → ③ <code>compute_loss()</code> 순전파 및 1스텝 SGD 역전파 검증 → ④ <code>EDarchStreamingGenerator(cfg_coef=3.0)</code> 스트리밍 생성 및 파형 복원 길이 일치 여부를 검증합니다.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+    </section>
+  </main>
+</body>
+</html>

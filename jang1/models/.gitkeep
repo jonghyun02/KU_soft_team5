@@ -1,0 +1,4 @@
+# Place trained weights exported from Google Colab T4 here:
+# 1. qwen2.5-3b-en2ko-dubbing.Q4_K_M.gguf (~1.95 GB)
+# 2. speaker_sovits_fp16.pth (~75-85 MB)
+# 3. speaker_gpt_fp16.ckpt (~145-155 MB)

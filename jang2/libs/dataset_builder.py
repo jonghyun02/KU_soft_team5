@@ -25,20 +25,24 @@ from libs.alignment import (
     build_hf_whisper_align_fn,
     compute_aligned_token_placement,
 )
+from libs.audio_encoder import inspect_hf_whisper_config
 from libs.codec import (
     ExternalMimiCodec,
-    MiniMimiCodec,
     SAMPLE_RATE,
     SAMPLES_PER_FRAME,
     load_mono_wav_24k,
 )
-from libs.config import EDarchConfig
+from libs.config import (
+    DEFAULT_MIMI_MODEL,
+    DEFAULT_PRETRAINED_LLM,
+    DEFAULT_SRC_AUDIO_ENCODER,
+    EDarchConfig,
+)
 from libs.dataset_parsing import (
     SplitLayout71379,
     SplitLayout71693,
     discover_71379_splits,
     discover_71693_splits,
-    extract_sublabel_korean_sentences,
     parse_71379_split,
     parse_71693_split,
     parse_single_split,
@@ -63,10 +67,10 @@ from libs.preprocessing_common import (
     validate_sim_bin,
 )
 from libs.tokenizer import (
+    HFTokenizerAdapter,
+    load_hf_tokenizer,
     load_korean_tokenizer,
-    normalize_korean_text,
-    resolve_spm_model_path,
-    train_korean_sentencepiece,
+    save_hf_tokenizer_meta,
 )
 
 logger = logging.getLogger(__name__)
@@ -78,16 +82,10 @@ def ensure_preprocess_optional_packages(args: argparse.Namespace) -> None:
         return
 
     needed: List[str] = []
-    needs_hf = (
-        args.codec == "mimi"
-        or (not args.only_71379 and args.ko_mode_71693 == "mms" and args.hooks_module is None)
-        or bool(args.ctc_align_model or args.whisper_align_model or args.wavlm_model)
-    )
-    if needs_hf:
-        if importlib.util.find_spec("transformers") is None:
-            needed.append("transformers>=4.46.0")
-        if importlib.util.find_spec("huggingface_hub") is None:
-            needed.append("huggingface_hub>=0.26.0")
+    if importlib.util.find_spec("transformers") is None:
+        needed.append("transformers>=4.46.0")
+    if importlib.util.find_spec("huggingface_hub") is None:
+        needed.append("huggingface_hub>=0.26.0")
 
     if (
         not args.only_71379
@@ -128,6 +126,7 @@ def process_71693_to_pt(
     max_gap_sec: float = 8.0,
     skip_existing: bool = True,
     max_samples: Optional[int] = None,
+    extract_src_mel_bins: int = 80,
 ) -> int:
     """전체 강의 WAV를 통째로 메모리에 올리지 않고 윈도우 구간만 부분 Seek 로드하여 `.pt`로 저장합니다."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -230,7 +229,12 @@ def process_71693_to_pt(
                         ko_wav, ko_ids, ko_pieces = cached
                     else:
                         ko_ids = list(sp_encode_fn(sp.ko_mtpe))
-                        validate_ko_token_ids(ko_ids, cfg.text_card)
+                        validate_ko_token_ids(
+                            ko_ids,
+                            cfg.text_card,
+                            text_eos_id=cfg.text_eos_id,
+                            text_pad_id=cfg.text_pad_id,
+                        )
                         ko_pieces = list(sp_pieces_fn(sp.ko_mtpe))
                         if mask_target:
                             est_frames = max(len(ko_ids) + 2, int(max(1, len(sp.ko_mtpe)) * 1.6))
@@ -318,6 +322,9 @@ def process_71693_to_pt(
                     align_mode=align_mode,
                     mask_target_audio=mask_target,
                     hard_max_frames=hard_max_frames,
+                    text_eos_id=cfg.text_eos_id,
+                    text_pad_id=cfg.text_pad_id,
+                    extract_src_mel_bins=extract_src_mel_bins,
                 )
 
                 if not mask_target and wavlm_sim_fn is not None and ko_speech_only.numel() > 0:
@@ -372,6 +379,7 @@ def process_71379_to_pt(
     max_samples: Optional[int] = None,
     standalone_real: bool = False,
     explicit_real_sim_bin: Optional[int] = None,
+    extract_src_mel_bins: int = 80,
 ) -> int:
     """파싱된 71379 씬 그룹들을 저메모리·정밀 정렬 `.pt` 파일로 변환하여 저장합니다."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -493,7 +501,12 @@ def process_71379_to_pt(
                             break
                         ko_ids = list(sp_encode_fn(rec.ko_text))
                         try:
-                            validate_ko_token_ids(ko_ids, cfg.text_card)
+                            validate_ko_token_ids(
+                                ko_ids,
+                                cfg.text_card,
+                                text_eos_id=cfg.text_eos_id,
+                                text_pad_id=cfg.text_pad_id,
+                            )
                         except ValueError:
                             failed_utt = True
                             break
@@ -573,6 +586,9 @@ def process_71379_to_pt(
                     align_mode=align_mode,
                     mask_target_audio=False,
                     hard_max_frames=hard_max_frames,
+                    text_eos_id=cfg.text_eos_id,
+                    text_pad_id=cfg.text_pad_id,
+                    extract_src_mel_bins=extract_src_mel_bins,
                 )
 
                 if wavlm_sim_fn is not None:
@@ -638,6 +654,7 @@ def verify_preprocessed_split(
         default_sim_bin=cfg.num_speaker_sim_bins - 1,
         text_eos_id=cfg.text_eos_id,
         num_speaker_sim_bins=cfg.num_speaker_sim_bins,
+        expected_mel_bins=cfg.src_audio_num_mels,
     )
     grpo_ds = GRPOPromptDataset(
         data_dir=split_dir,
@@ -651,14 +668,21 @@ def verify_preprocessed_split(
 
 
 def run_preprocess_datasets(args: argparse.Namespace) -> None:
-    """대용량 AI-Hub 71693·71379 데이터셋을 저메모리 순차 파이프라인으로 전처리하여 train/val로 분리 저장합니다."""
+    """대용량 AI-Hub 71693·71379 데이터셋을 사전학습 LLM 토크나이저·Whisper Log-Mel·Mimi 규격으로 전처리합니다."""
     ensure_preprocess_optional_packages(args)
     logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
     device = setup_device(cpu_only=args.cpu, seed=args.seed, tag="PreprocessAll")
 
-    cfg = EDarchConfig.from_preset(args.preset)
-    if args.ko_vocab_size is not None:
-        cfg.text_card = args.ko_vocab_size
+    num_codebooks = int(getattr(args, "num_codebooks", 8))
+    dep_sched = (
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 8, 8, 8, 8, 8, 8]
+        if num_codebooks == 16
+        else list(range(num_codebooks))
+    )
+    cfg = EDarchConfig(
+        num_codebooks_per_stream=num_codebooks,
+        depformer_weights_schedule=dep_sched,
+    )
 
     requested_splits: Set[str] = (
         {"train", "val"} if args.splits == "both" else {args.splits}
@@ -682,7 +706,7 @@ def run_preprocess_datasets(args: argparse.Namespace) -> None:
             f"전처리할 활성 데이터셋이 없습니다 (dir_71693={args.dir_71693}, dir_71379={args.dir_71379})."
         )
 
-    layouts_93, sublabel_ko_dirs = (
+    layouts_93, _ = (
         discover_71693_splits(args.dir_71693, requested_splits)
         if use_71693
         else ([], [])
@@ -696,72 +720,33 @@ def run_preprocess_datasets(args: argparse.Namespace) -> None:
     ly79_map = {ly.split_name: ly for ly in layouts_79}
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    tok_path = resolve_spm_model_path(
-        args.tokenizer if args.tokenizer is not None else (args.output_dir / "ko_spm.model")
-    )
+    hf_tok_arg = getattr(args, "hf_tokenizer", None) or DEFAULT_PRETRAINED_LLM
 
     ordered_splits = [s for s in ("train", "val") if s in requested_splits]
     first_split = ordered_splits[0]
     first_g93, first_g79 = parse_single_split(first_split, ly93_map, ly79_map, args)
 
-    if not tok_path.exists():
-        logger.info("SentencePiece 토크나이저(%s) 자동 학습용 코퍼스 수집 중...", tok_path)
-        corpus_seen: Set[str] = set()
-        corpus_list: List[str] = []
+    if args.tokenizer is not None and args.tokenizer.exists():
+        sp_proc = load_korean_tokenizer(args.tokenizer)
+        if isinstance(sp_proc, HFTokenizerAdapter):
+            save_hf_tokenizer_meta(args.output_dir, sp_proc)
+            cfg.pretrained_llm_name = sp_proc.model_id
+    else:
+        logger.info("사전학습 HuggingFace LLM 토크나이저 로드 중: %s", hf_tok_arg)
+        sp_proc = load_hf_tokenizer(hf_tok_arg)
+        save_hf_tokenizer_meta(args.output_dir, sp_proc)
+        cfg.pretrained_llm_name = str(hf_tok_arg)
 
-        def _add_sent(s: str) -> None:
-            ns = normalize_korean_text(s)
-            if ns and ns not in corpus_seen:
-                corpus_seen.add(ns)
-                corpus_list.append(ns)
-
-        if first_g93 is not None:
-            for spans in first_g93.values():
-                for s_item in spans:
-                    _add_sent(s_item.ko_mtpe)
-        if first_g79 is not None:
-            for recs in first_g79.values():
-                for r_item in recs:
-                    _add_sent(r_item.ko_text)
-
-        if not args.no_sublabel_corpus and sublabel_ko_dirs:
-            sub_sents = extract_sublabel_korean_sentences(
-                sublabel_ko_dirs, num_io_threads=args.io_threads
-            )
-            for s_txt in sub_sents:
-                _add_sent(s_txt)
-            logger.info("[Sublabel] 한국어 학술 문장 %d개 코퍼스 병합 완료", len(sub_sents))
-            del sub_sents
-
-        if not corpus_list:
-            raise ValueError("SentencePiece 학습용 한국어 문장이 하나도 수집되지 않았습니다.")
-
-        logger.info(
-            "SentencePiece 학습 시작: 고유 문장 %d개 -> %s (목표 vocab=%d)",
-            len(corpus_list),
-            tok_path,
-            cfg.text_card,
-        )
-        tok_path = train_korean_sentencepiece(
-            sentences=corpus_list,
-            output_model_path=tok_path,
-            vocab_size=cfg.text_card,
-            model_type="unigram",
-            byte_fallback=True,
-        )
-        del corpus_list, corpus_seen
-        gc.collect()
-
-    sp_proc = load_korean_tokenizer(tok_path)
-    sp_vocab = int(sp_proc.GetPieceSize())
-    if args.ko_vocab_size is None and sp_vocab != cfg.text_card:
-        logger.info("SentencePiece 실제 어휘 크기(%d)에 맞춰 text_card를 조정합니다.", sp_vocab)
-        cfg.text_card = sp_vocab
-    elif sp_vocab > cfg.text_card:
-        raise ValueError(
-            f"토크나이저 어휘 크기({sp_vocab})가 설정된 text_card({cfg.text_card})보다 큽니다."
-        )
-    logger.info("한국어 토크나이저 준비 완료: %s (vocab_size=%d)", tok_path, sp_vocab)
+    cfg.text_card = int(sp_proc.GetPieceSize())
+    cfg.text_eos_id = int(sp_proc.eos_id())
+    cfg.text_pad_id = int(sp_proc.pad_id())
+    logger.info(
+        "LLM 토크나이저 준비 완료: %s (vocab_size=%d, eos=%d, pad=%d)",
+        cfg.pretrained_llm_name,
+        cfg.text_card,
+        cfg.text_eos_id,
+        cfg.text_pad_id,
+    )
 
     sp_encode_fn = lambda txt: list(sp_proc.EncodeAsIds(txt))
     sp_pieces_fn = lambda txt: list(sp_proc.EncodeAsPieces(txt))
@@ -769,15 +754,9 @@ def run_preprocess_datasets(args: argparse.Namespace) -> None:
     hooks_mod = importlib.import_module(args.hooks_module) if args.hooks_module else None
     custom_tts = getattr(hooks_mod, "zero_shot_ko_tts_fn", None) if hooks_mod else None
 
-    if args.codec == "mimi":
-        logger.info("사전학습 Mimi 코덱 로드 중: %s", args.mimi_model)
-        codec_mod: torch.nn.Module = ExternalMimiCodec(cfg, model_id=args.mimi_model).to(device).eval()
-    else:
-        logger.warning(
-            "--codec mini(데모용 미학습 MiniMimiCodec)가 선택되었습니다. "
-            "실제 음성 합성 품질 학습 시에는 기본값(--codec mimi)을 사용하세요."
-        )
-        codec_mod = MiniMimiCodec(cfg).to(device).eval()
+    mimi_id = getattr(args, "mimi_model", None) or DEFAULT_MIMI_MODEL
+    logger.info("사전학습 Mimi 코덱 로드 중(한국어 타깃 인코딩 전용): %s (Q=%d)", mimi_id, cfg.dep_q)
+    codec_mod = ExternalMimiCodec(cfg, model_id=mimi_id).to(device).eval()
 
     @torch.inference_mode()
     def mimi_encode_fn(wav: torch.Tensor) -> torch.Tensor:
@@ -815,8 +794,23 @@ def run_preprocess_datasets(args: argparse.Namespace) -> None:
         if (args.align_mode == "auto" and ko_align_fn is None)
         else args.align_mode
     )
-    standalone_71379 = use_71379 and not use_71693
+    standalone_real_71379 = use_71379 and not use_71693
     explicit_real_sim_bin = getattr(args, "real_pair_sim_bin", None)
+
+    src_enc_arg = getattr(args, "src_audio_encoder", None) or DEFAULT_SRC_AUDIO_ENCODER
+    explicit_mels = getattr(args, "whisper_num_mels", None)
+    if explicit_mels is not None:
+        extract_src_mel_bins = int(explicit_mels)
+    else:
+        w_info = inspect_hf_whisper_config(str(src_enc_arg))
+        extract_src_mel_bins = int(w_info["num_mel_bins"])
+    cfg.src_audio_encoder_name = str(src_enc_arg)
+    cfg.src_audio_num_mels = extract_src_mel_bins
+    logger.info(
+        "Whisper Log-Mel 추출 활성화: model=%s (n_mels=%d, FP16 src_mel 저장)",
+        src_enc_arg,
+        extract_src_mel_bins,
+    )
 
     stats: dict[str, dict[str, int]] = {"train": {}, "val": {}}
     for idx_sp, sp_name in enumerate(ordered_splits):
@@ -861,8 +855,9 @@ def run_preprocess_datasets(args: argparse.Namespace) -> None:
                 max_overlap_sec=args.max_overlap_sec,
                 skip_existing=not args.overwrite,
                 max_samples=val_cap_79,
-                standalone_real=standalone_71379,
+                standalone_real=standalone_real_71379,
                 explicit_real_sim_bin=explicit_real_sim_bin,
+                extract_src_mel_bins=extract_src_mel_bins,
             )
             stats[sp_name]["71379"] = cnt_79
             cur_g79 = None
@@ -898,6 +893,7 @@ def run_preprocess_datasets(args: argparse.Namespace) -> None:
                 max_gap_sec=args.max_gap_sec,
                 skip_existing=not args.overwrite,
                 max_samples=val_cap_93,
+                extract_src_mel_bins=extract_src_mel_bins,
             )
             stats[sp_name]["71693"] = cnt_93
             cur_g93 = None

@@ -1,39 +1,38 @@
-"""SentencePiece 기반 한국어 서브워드 토크나이저 학습·로드 및 코퍼스 추출 모듈."""
+"""HuggingFace 사전학습 LLM 토크나이저 어댑터, 레거시 `.model` 변환 로더 및 AI-Hub JSON 텍스트 정규화 모듈."""
 
 from __future__ import annotations
 
 import json
 import re
-import tempfile
 import unicodedata
 from pathlib import Path
-from typing import Any, List, Mapping, Optional, Protocol, Sequence, Set, Tuple, Union
+from typing import Any, List, Mapping, Optional, Protocol, Sequence, Tuple, Union
 
-import sentencepiece as spm
+EDARCH_HF_TOKENIZER_FORMAT = "edarch_hf_tokenizer"
+EDARCH_HF_TOKENIZER_FILENAME = "edarch_tokenizer.json"
 
-TEXT_UNK_ID = 0
-SPM_BOS_ID = 1
-TEXT_EOS_ID = 2
-TEXT_PAD_ID = 3
-
-SPECIAL_TOKENS: Tuple[str, str, str, str] = ("<unk>", "<s>", "</s>", "<pad>")
-SPACE_MARKER = "\u2581"
+_HF_PAD_CANDIDATE_TOKENS: Tuple[str, ...] = (
+    "<|fim_pad|>",
+    "<|finetune_right_pad_id|>",
+    "<|pad|>",
+    "<pad>",
+    "<|reserved_special_token_0|>",
+    "<|extra_0|>",
+)
 
 _EMPTY_TEXT_MARKERS = {"", "-", "n/a", "na", "null", "none", "x"}
 _LEADING_TRANSCRIPT_NOISE_RE = re.compile(r"^(?:##+|\*\*+|//+)\s*")
-_MAX_VOCAB_HINT_RE = re.compile(r"<=\s*(\d+)")
-_MIN_VOCAB_HINT_RE = re.compile(r"smaller than required_chars\.\s*\d+\s*vs\s*(\d+)")
 
 
 class TokenizerProtocol(Protocol):
-    """EDarch 파이프라인에서 사용하는 SentencePiece 호환 토크나이저 인터페이스 프로토콜입니다."""
+    """EDarch 파이프라인에서 사용하는 통합 토크나이저 인터페이스 프로토콜입니다."""
 
     def EncodeAsIds(self, text: str) -> List[int]:
         """문자열을 서브워드 토큰 ID 리스트로 인코딩합니다."""
         ...
 
     def EncodeAsPieces(self, text: str) -> List[str]:
-        """문자열을 서브워드 문자열 조각 리스트로 인코딩합니다."""
+        """문자열을 정렬 가중치 산출용 서브워드 조각 리스트로 인코딩합니다."""
         ...
 
     def DecodeIds(self, ids: Sequence[int]) -> str:
@@ -45,11 +44,11 @@ class TokenizerProtocol(Protocol):
         ...
 
     def IdToPiece(self, idx: int) -> str:
-        """토큰 ID에 대응하는 서브워드 문자열을 반환합니다."""
+        """토큰 ID에 대응하는 문자열 조각을 반환합니다."""
         ...
 
     def PieceToId(self, piece: str) -> int:
-        """서브워드 문자열에 대응하는 토큰 ID를 반환합니다."""
+        """문자열 조각에 대응하는 토큰 ID를 반환합니다."""
         ...
 
     def unk_id(self) -> int:
@@ -65,7 +64,7 @@ class TokenizerProtocol(Protocol):
         ...
 
     def pad_id(self) -> int:
-        """패딩(PAD) 특수 토큰 ID를 반환합니다."""
+        """침묵·대기 프레임용 패딩(PAD) 특수 토큰 ID를 반환합니다."""
         ...
 
 
@@ -77,153 +76,289 @@ def normalize_korean_text(text: str) -> str:
     return " ".join(norm.strip().split())
 
 
-def resolve_spm_model_path(path: Path | str) -> Path:
-    """출력 경로에 `.model` 확장자가 없으면 자동으로 부여하여 정규화된 경로를 반환합니다."""
-    out_path = Path(path)
-    if out_path.suffix.lower() == ".json":
+def resolve_hf_special_token_ids(
+    hf_tok: Any,
+    model_vocab_size: Optional[int] = None,
+    explicit_eos_id: Optional[int] = None,
+    explicit_pad_id: Optional[int] = None,
+) -> Tuple[int, int, int, int, int]:
+    """HuggingFace 토크나이저와 모델 어휘 크기에서 충돌 없는 `(vocab_size, unk_id, bos_id, eos_id, pad_id)`를 결정합니다."""
+    tok_len = int(len(hf_tok))
+    vocab_size = max(tok_len, int(model_vocab_size)) if model_vocab_size is not None else tok_len
+
+    raw_eos = explicit_eos_id if explicit_eos_id is not None else getattr(hf_tok, "eos_token_id", None)
+    if isinstance(raw_eos, (list, tuple)) and raw_eos:
+        raw_eos = raw_eos[0]
+    if raw_eos is None or not (0 <= int(raw_eos) < vocab_size):
         raise ValueError(
-            f"커스텀 JSON 토크나이저 포맷은 지원되지 않습니다: {out_path}. "
-            "SentencePiece 모델 파일 경로(예: ko_spm.model)를 지정하세요."
+            f"HuggingFace 토크나이저에서 유효한 eos_token_id를 결정할 수 없습니다: {raw_eos} (vocab_size={vocab_size})"
         )
-    if out_path.suffix.lower() != ".model":
-        return Path(f"{out_path}.model")
-    return out_path
+    eos_id = int(raw_eos)
 
+    pad_id: Optional[int] = None
+    if explicit_pad_id is not None:
+        pad_id = int(explicit_pad_id)
+    else:
+        raw_pad = getattr(hf_tok, "pad_token_id", None)
+        if raw_pad is not None and int(raw_pad) != eos_id and 0 <= int(raw_pad) < vocab_size:
+            pad_id = int(raw_pad)
+        else:
+            vocab_map = hf_tok.get_vocab() if hasattr(hf_tok, "get_vocab") else {}
+            for cand_tok in _HF_PAD_CANDIDATE_TOKENS:
+                cand_id = vocab_map.get(cand_tok)
+                if cand_id is not None and int(cand_id) != eos_id and 0 <= int(cand_id) < vocab_size:
+                    pad_id = int(cand_id)
+                    break
+        if pad_id is None and vocab_size > tok_len:
+            cand_id = vocab_size - 1
+            if cand_id != eos_id:
+                pad_id = cand_id
+        if pad_id is None:
+            for cand_id in range(vocab_size - 1, -1, -1):
+                if cand_id != eos_id:
+                    pad_id = cand_id
+                    break
 
-def load_korean_tokenizer(path: Path | str) -> TokenizerProtocol:
-    """SentencePiece 바이너리 `.model` 파일을 로드하고 특수 토큰 규격을 검증합니다."""
-    tok_path = Path(path)
-    if not tok_path.exists():
-        raise FileNotFoundError(f"SentencePiece 토크나이저 파일을 찾을 수 없습니다: {tok_path}")
-
-    if tok_path.suffix.lower() == ".json":
+    if pad_id is None or pad_id == eos_id or not (0 <= pad_id < vocab_size):
         raise ValueError(
-            f"{tok_path} 파일은 레거시 JSON 토크나이저입니다. "
-            "SentencePiece 모델(.model) 파일을 지정하거나 새로 학습하세요."
+            f"EOS({eos_id})와 구분되는 유효한 PAD 토큰 ID를 할당하지 못했습니다 (vocab_size={vocab_size})."
         )
-    try:
-        with tok_path.open("rb") as f:
-            head = f.read(16).lstrip()
-        if head.startswith(b"{"):
-            raise ValueError(
-                f"{tok_path} 파일은 바이너리 SentencePiece 모델이 아닌 JSON 파일입니다. "
-                "SentencePiece 모델(.model)을 사용하세요."
-            )
-    except OSError as exc:
-        raise OSError(f"토크나이저 파일을 읽을 수 없습니다: {tok_path}") from exc
 
-    proc = spm.SentencePieceProcessor()
-    proc.Load(str(tok_path))
-    return proc
+    raw_unk = getattr(hf_tok, "unk_token_id", None)
+    unk_id = int(raw_unk) if (raw_unk is not None and 0 <= int(raw_unk) < vocab_size) else 0
+    raw_bos = getattr(hf_tok, "bos_token_id", None)
+    bos_id = int(raw_bos) if (raw_bos is not None and 0 <= int(raw_bos) < vocab_size) else eos_id
+    return vocab_size, unk_id, bos_id, eos_id, pad_id
 
 
-def train_korean_sentencepiece(
-    sentences: Sequence[str],
-    output_model_path: Path | str,
-    vocab_size: int = 32000,
-    character_coverage: float = 0.9995,
-    model_type: str = "unigram",
-    byte_fallback: bool = True,
-) -> Path:
-    """한국어 문장 코퍼스로부터 EDarch 특수 토큰 규격의 SentencePiece `.model`을 학습하고 저장 경로를 반환합니다."""
-    min_required = max(TEXT_EOS_ID, TEXT_PAD_ID) + 8
-    if vocab_size < min_required:
-        raise ValueError(f"vocab_size({vocab_size})는 최소 {min_required} 이상이어야 합니다.")
-    if model_type not in ("unigram", "bpe", "char", "word"):
-        raise ValueError(f"지원하지 않는 SentencePiece model_type입니다: {model_type}")
+class HFTokenizerAdapter:
+    """HuggingFace AutoTokenizer를 EDarch `TokenizerProtocol` 인터페이스에 맞추어 감싸는 어댑터입니다."""
 
-    cleaned_lines: List[str] = []
-    for line in sentences:
-        norm_line = normalize_korean_text(line)
-        if norm_line:
-            cleaned_lines.append(norm_line)
-    if not cleaned_lines:
-        raise ValueError("SentencePiece 학습을 위한 유효한 한국어 문장이 비어 있습니다.")
-
-    final_model_path = resolve_spm_model_path(output_model_path).resolve()
-    final_model_path.parent.mkdir(parents=True, exist_ok=True)
-    model_prefix = str(final_model_path.with_suffix(""))
-
-    use_byte_fb = bool(byte_fallback and vocab_size >= 300)
-    unique_chars = len({ch for s in cleaned_lines for ch in s if not ch.isspace()})
-    base_pieces = 260 if use_byte_fb else 4
-    min_needed_vocab = base_pieces + unique_chars + 4
-
-    if vocab_size < min_needed_vocab and use_byte_fb and vocab_size < 512:
-        use_byte_fb = False
-        base_pieces = 4
-        min_needed_vocab = base_pieces + unique_chars + 4
-
-    corpus_upper = base_pieces + max(32, unique_chars * 4, len(cleaned_lines) * 4)
-    cur_vocab = min(vocab_size, max(min_needed_vocab, corpus_upper))
-    cur_vocab = max(min_required, min(vocab_size, cur_vocab))
-
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", suffix=".txt", delete=False
-    ) as tmp_f:
-        tmp_corpus_path = Path(tmp_f.name)
-        for line in cleaned_lines:
-            tmp_f.write(line + "\n")
-
-    try:
-        for _ in range(12):
-            try:
-                spm.SentencePieceTrainer.Train(
-                    input=str(tmp_corpus_path),
-                    model_prefix=model_prefix,
-                    vocab_size=cur_vocab,
-                    character_coverage=character_coverage,
-                    model_type=model_type,
-                    byte_fallback=use_byte_fb,
-                    unk_id=TEXT_UNK_ID,
-                    bos_id=SPM_BOS_ID,
-                    eos_id=TEXT_EOS_ID,
-                    pad_id=TEXT_PAD_ID,
-                    hard_vocab_limit=False,
-                    minloglevel=2,
-                )
-                break
-            except RuntimeError as exc:
-                msg = str(exc)
-                if "Vocabulary size too high" in msg:
-                    m_max = _MAX_VOCAB_HINT_RE.search(msg)
-                    if m_max is not None:
-                        hinted = int(m_max.group(1))
-                        if hinted < cur_vocab and hinted >= min_required:
-                            cur_vocab = hinted
-                            continue
-                    if cur_vocab > min_required:
-                        cur_vocab = max(min_required, int(cur_vocab * 0.75))
-                        continue
-                if "smaller than required_chars" in msg:
-                    m_min = _MIN_VOCAB_HINT_RE.search(msg)
-                    needed = int(m_min.group(1)) if m_min is not None else (cur_vocab + 64)
-                    if needed <= vocab_size and needed > cur_vocab:
-                        cur_vocab = needed
-                        continue
-                    if use_byte_fb:
-                        use_byte_fb = False
-                        cur_vocab = min(vocab_size, max(min_required, unique_chars + 16))
-                        continue
-                raise
-    finally:
-        try:
-            tmp_corpus_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-    proc = load_korean_tokenizer(final_model_path)
-    if (
-        proc.unk_id() != TEXT_UNK_ID
-        or proc.bos_id() != SPM_BOS_ID
-        or proc.eos_id() != TEXT_EOS_ID
-        or proc.pad_id() != TEXT_PAD_ID
+    def __init__(
+        self,
+        hf_tok: Any,
+        model_id: str,
+        vocab_size: Optional[int] = None,
+        eos_id: Optional[int] = None,
+        pad_id: Optional[int] = None,
     ):
-        raise RuntimeError(
-            f"학습된 SentencePiece 특수 토큰 ID가 규격(0,1,2,3)과 다릅니다: "
-            f"unk={proc.unk_id()}, bos={proc.bos_id()}, eos={proc.eos_id()}, pad={proc.pad_id()}"
+        """HuggingFace 토크나이저와 특수 토큰 규격(EOS/PAD 분리 보장)을 초기화합니다."""
+        self.hf_tok = hf_tok
+        self.model_id = str(model_id)
+        (
+            self._vocab_size,
+            self._unk_id,
+            self._bos_id,
+            self._eos_id,
+            self._pad_id,
+        ) = resolve_hf_special_token_ids(
+            hf_tok,
+            model_vocab_size=vocab_size,
+            explicit_eos_id=eos_id,
+            explicit_pad_id=pad_id,
         )
-    return final_model_path
+
+    def EncodeAsIds(self, text: str) -> List[int]:
+        """정규화된 문자열을 특수 토큰 없이 서브워드 ID 리스트로 인코딩합니다."""
+        norm = normalize_korean_text(text)
+        if not norm:
+            return []
+        ids = self.hf_tok.encode(norm, add_special_tokens=False)
+        return [int(i) for i in ids if int(i) not in (self._eos_id, self._pad_id)]
+
+    def EncodeAsPieces(self, text: str) -> List[str]:
+        """정렬 가중치 산출을 위해 각 인코딩 토큰에 대응하는 문자 조각 리스트를 반환합니다."""
+        ids = self.EncodeAsIds(text)
+        pieces: List[str] = []
+        for tid in ids:
+            decoded = self.hf_tok.decode([tid], skip_special_tokens=False)
+            cleaned = decoded.replace("\ufffd", "").strip()
+            pieces.append(cleaned if cleaned else "a")
+        return pieces
+
+    def DecodeIds(self, ids: Sequence[int]) -> str:
+        """토큰 ID 시퀀스를 원본 한국어 문자열로 복원합니다."""
+        clean_ids = [
+            int(i)
+            for i in ids
+            if 0 <= int(i) < self._vocab_size and int(i) not in (self._eos_id, self._pad_id)
+        ]
+        if not clean_ids:
+            return ""
+        return str(self.hf_tok.decode(clean_ids, skip_special_tokens=True)).strip()
+
+    def GetPieceSize(self) -> int:
+        """모델 임베딩 테이블과 일치하는 전체 어휘 사전 크기를 반환합니다."""
+        return self._vocab_size
+
+    def IdToPiece(self, idx: int) -> str:
+        """토큰 ID에 대응하는 문자열 조각을 반환합니다."""
+        if int(idx) == self._pad_id:
+            return "<pad>"
+        if int(idx) == self._eos_id:
+            return "</s>"
+        tok = self.hf_tok.convert_ids_to_tokens(int(idx))
+        return str(tok) if tok is not None else ""
+
+    def PieceToId(self, piece: str) -> int:
+        """문자열 조각에 대응하는 토큰 ID를 반환합니다."""
+        if piece == "<pad>":
+            return self._pad_id
+        if piece == "</s>":
+            return self._eos_id
+        tid = self.hf_tok.convert_tokens_to_ids(piece)
+        return int(tid) if tid is not None else self._unk_id
+
+    def unk_id(self) -> int:
+        """미등록(UNK) 토큰 ID를 반환합니다."""
+        return self._unk_id
+
+    def bos_id(self) -> int:
+        """시작(BOS) 토큰 ID를 반환합니다."""
+        return self._bos_id
+
+    def eos_id(self) -> int:
+        """종료(EOS) 토큰 ID를 반환합니다."""
+        return self._eos_id
+
+    def pad_id(self) -> int:
+        """침묵/대기 프레임용 패딩(PAD) 토큰 ID를 반환합니다."""
+        return self._pad_id
+
+
+def save_hf_tokenizer_meta(
+    output_path: Path | str,
+    adapter: HFTokenizerAdapter,
+) -> Path:
+    """HuggingFace LLM 토크나이저 연결 메타데이터(`edarch_tokenizer.json`)를 저장합니다."""
+    out = Path(output_path)
+    if out.is_dir() or out.suffix.lower() != ".json":
+        out.mkdir(parents=True, exist_ok=True)
+        meta_path = out / EDARCH_HF_TOKENIZER_FILENAME
+    else:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        meta_path = out
+
+    payload = {
+        "format": EDARCH_HF_TOKENIZER_FORMAT,
+        "model_id": adapter.model_id,
+        "vocab_size": adapter.GetPieceSize(),
+        "unk_id": adapter.unk_id(),
+        "bos_id": adapter.bos_id(),
+        "eos_id": adapter.eos_id(),
+        "pad_id": adapter.pad_id(),
+    }
+    meta_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return meta_path
+
+
+def load_hf_tokenizer(
+    model_id_or_dir: Path | str,
+    vocab_size: Optional[int] = None,
+    eos_id: Optional[int] = None,
+    pad_id: Optional[int] = None,
+) -> HFTokenizerAdapter:
+    """HuggingFace 모델 ID 또는 로컬 디렉터리에서 `HFTokenizerAdapter`를 로드합니다."""
+    try:
+        from transformers import AutoConfig, AutoTokenizer
+    except ImportError as exc:
+        raise RuntimeError(
+            "HuggingFace LLM 토크나이저를 로드하려면 `transformers` 패키지가 필요합니다: "
+            "pip install transformers>=4.46.0"
+        ) from exc
+
+    src_str = str(model_id_or_dir)
+    hf_tok = AutoTokenizer.from_pretrained(src_str, use_fast=True)
+    resolved_vocab = vocab_size
+    if resolved_vocab is None:
+        try:
+            hf_cfg = AutoConfig.from_pretrained(src_str)
+            cfg_vocab = getattr(hf_cfg, "vocab_size", None)
+            if cfg_vocab is not None:
+                resolved_vocab = int(cfg_vocab)
+        except Exception:
+            pass
+    return HFTokenizerAdapter(
+        hf_tok=hf_tok,
+        model_id=src_str,
+        vocab_size=resolved_vocab,
+        eos_id=eos_id,
+        pad_id=pad_id,
+    )
+
+
+def _try_load_edarch_hf_meta(meta_path: Path) -> Optional[dict[str, Any]]:
+    """파일이 `edarch_hf_tokenizer` JSON 메타데이터인지 검사하고 파싱 딕셔너리를 반환합니다."""
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if isinstance(data, dict) and data.get("format") == EDARCH_HF_TOKENIZER_FORMAT:
+        return data
+    return None
+
+
+def load_korean_tokenizer(
+    path: Path | str,
+    vocab_size: Optional[int] = None,
+    eos_id: Optional[int] = None,
+    pad_id: Optional[int] = None,
+) -> TokenizerProtocol:
+    """`edarch_tokenizer.json`, HuggingFace 모델 ID/디렉터리 또는 레거시 `.model`(변환용)을 로드합니다."""
+    raw_str = str(path)
+    tok_path = Path(path)
+
+    if tok_path.is_dir():
+        meta_file = tok_path / EDARCH_HF_TOKENIZER_FILENAME
+        if meta_file.exists():
+            meta = _try_load_edarch_hf_meta(meta_file)
+            if meta is not None:
+                return load_hf_tokenizer(
+                    meta["model_id"],
+                    vocab_size=vocab_size if vocab_size is not None else meta.get("vocab_size"),
+                    eos_id=eos_id if eos_id is not None else meta.get("eos_id"),
+                    pad_id=pad_id if pad_id is not None else meta.get("pad_id"),
+                )
+        if (tok_path / "tokenizer.json").exists() or (tok_path / "tokenizer_config.json").exists():
+            return load_hf_tokenizer(
+                tok_path, vocab_size=vocab_size, eos_id=eos_id, pad_id=pad_id
+            )
+        raise FileNotFoundError(
+            f"디렉터리({tok_path})에서 edarch_tokenizer.json 또는 HuggingFace 토크나이저 파일을 찾지 못했습니다."
+        )
+
+    if tok_path.exists():
+        if tok_path.suffix.lower() == ".json":
+            meta = _try_load_edarch_hf_meta(tok_path)
+            if meta is not None:
+                return load_hf_tokenizer(
+                    meta["model_id"],
+                    vocab_size=vocab_size if vocab_size is not None else meta.get("vocab_size"),
+                    eos_id=eos_id if eos_id is not None else meta.get("eos_id"),
+                    pad_id=pad_id if pad_id is not None else meta.get("pad_id"),
+                )
+            raise ValueError(
+                f"{tok_path} 파일은 지원되지 않는 JSON 토크나이저입니다. edarch_tokenizer.json을 지정하세요."
+            )
+        # 기존 ko_spm.model 기반 .pt 마이그레이션(reencode_pt_tokenizer.py) 호환용 지연 로드
+        import sentencepiece as spm
+
+        proc = spm.SentencePieceProcessor()
+        proc.Load(str(tok_path))
+        return proc
+
+    hf_candidate = raw_str.replace("\\", "/")
+    if (
+        hf_candidate.count("/") == 1
+        and ":" not in hf_candidate
+        and not hf_candidate.startswith((".", "/"))
+        and not hf_candidate.lower().endswith((".model", ".json"))
+    ):
+        return load_hf_tokenizer(
+            hf_candidate, vocab_size=vocab_size, eos_id=eos_id, pad_id=pad_id
+        )
+
+    raise FileNotFoundError(f"토크나이저 파일 또는 HuggingFace 모델 ID를 찾을 수 없습니다: {path}")
 
 
 def parse_hhmmss(ts: Union[str, int, float]) -> float:
@@ -312,213 +447,3 @@ def classify_71379_accent(t_code_raw: str, en_wav_name: str, json_name: str) -> 
     if lower_en.endswith("_en.wav") or lower_jp.endswith("_en.json"):
         return "us"
     return None
-
-
-def extract_korean_sentences_from_path(
-    input_path: Path,
-    use_mt_fallback: bool = False,
-    en_accent_71379: str = "all",
-) -> List[str]:
-    """텍스트 파일(`.txt`) 또는 AI-Hub 71693·71379 JSON 파일/디렉터리에서 한국어 문장을 추출합니다."""
-    if not input_path.exists():
-        raise FileNotFoundError(f"토크나이저 학습 입력 경로를 찾을 수 없습니다: {input_path}")
-
-    if input_path.is_file() and input_path.suffix.lower() != ".json":
-        lines = input_path.read_text(encoding="utf-8-sig").splitlines()
-        return [normalize_korean_text(ln) for ln in lines if normalize_korean_text(ln)]
-
-    json_files = [input_path] if input_path.is_file() else sorted(input_path.rglob("*.json"))
-    stt_text_by_stem: dict[str, str] = {}
-    stt_ordered_texts: List[Tuple[str, str]] = []
-    deidentified_stems: Set[str] = set()
-    trans_71379_records: List[Tuple[str, dict[str, Any]]] = []
-    direct_sentences: List[str] = []
-
-    for jf in json_files:
-        lower_jname = jf.name.lower()
-        if lower_jname.endswith(("_es.json", "_ru.json")):
-            continue
-        try:
-            payload = json.loads(jf.read_text(encoding="utf-8-sig"))
-        except (OSError, json.JSONDecodeError):
-            continue
-
-        for raw_rec in extract_json_records(payload):
-            _, item = normalize_record_keys(raw_rec)
-
-            if is_71693_record(item):
-                src_lang = str(item.get("source_language") or "").strip().lower()
-                tgt_lang = str(item.get("target_language") or "").strip().lower()
-                if src_lang.startswith("en") and tgt_lang.startswith("ko"):
-                    ko_txt = clean_transcript_text(item.get("mtpe"))
-                    if not ko_txt and use_mt_fallback:
-                        ko_txt = clean_transcript_text(item.get("mt"))
-                    if ko_txt:
-                        direct_sentences.append(ko_txt)
-                continue
-
-            if "음성파일명" in item and "t-fname" not in item and "t-code" not in item:
-                ko_fname = clean_transcript_text(item.get("음성파일명"))
-                stem_key = Path(ko_fname).stem.lower() if ko_fname else ""
-                is_deid = str(item.get("비식별화") or "").strip().upper() == "O"
-                if is_deid:
-                    if stem_key:
-                        deidentified_stems.add(stem_key)
-                    continue
-                stt_txt = (
-                    clean_transcript_text(item.get("번역본"))
-                    or clean_transcript_text(item.get("철자전사"))
-                    or clean_transcript_text(item.get("발음전사"))
-                    or clean_transcript_text(item.get("전사작업본"))
-                )
-                if stt_txt:
-                    if stem_key:
-                        stt_text_by_stem[stem_key] = stt_txt
-                    stt_ordered_texts.append((stem_key, stt_txt))
-                continue
-
-            if any(k in item for k in ("t-fname", "s-fname", "t-code", "최종번역문", "최종번역")):
-                trans_71379_records.append((jf.name, item))
-                continue
-
-            generic_txt = (
-                clean_transcript_text(item.get("ko_mtpe"))
-                or clean_transcript_text(item.get("ko"))
-                or clean_transcript_text(item.get("한국어"))
-                or clean_transcript_text(item.get("수정원문"))
-                or clean_transcript_text(item.get("원문"))
-            )
-            if not generic_txt and use_mt_fallback:
-                generic_txt = clean_transcript_text(item.get("ko_mt"))
-            if not generic_txt:
-                label_info = item.get("라벨링") or item.get("labeling")
-                if isinstance(label_info, dict):
-                    _, lower_lbl = normalize_record_keys(label_info)
-                    generic_txt = clean_transcript_text(lower_lbl.get("한국어")) or clean_transcript_text(
-                        lower_lbl.get("ko")
-                    )
-            if generic_txt:
-                direct_sentences.append(generic_txt)
-
-    for jname, item in trans_71379_records:
-        s_code = str(item.get("s-code") or "ko-KR").strip().lower()
-        if s_code and not s_code.startswith("ko"):
-            continue
-        ko_wav_name = clean_transcript_text(item.get("s-fname"))
-        en_wav_name = clean_transcript_text(item.get("t-fname"))
-        t_code = str(item.get("t-code") or "").strip()
-        variant = classify_71379_accent(t_code, en_wav_name, jname)
-        if variant is None:
-            continue
-        if en_accent_71379 != "all" and variant != en_accent_71379:
-            continue
-        ko_stem = Path(ko_wav_name).stem.lower() if ko_wav_name else ""
-        if ko_stem and ko_stem in deidentified_stems:
-            continue
-        if str(item.get("비식별화") or "").strip().upper() == "O":
-            continue
-        ko_txt = clean_transcript_text(item.get("수정원문")) or clean_transcript_text(item.get("원문"))
-        if not ko_txt and ko_stem:
-            ko_txt = stt_text_by_stem.get(ko_stem, "")
-        if ko_txt:
-            direct_sentences.append(ko_txt)
-
-    if not trans_71379_records and stt_ordered_texts:
-        for stem_key, stt_txt in stt_ordered_texts:
-            if not stem_key or stem_key not in deidentified_stems:
-                direct_sentences.append(stt_txt)
-
-    sentences: List[str] = []
-    seen: Set[str] = set()
-    for raw_sent in direct_sentences:
-        norm_sent = normalize_korean_text(raw_sent)
-        if norm_sent and norm_sent not in seen:
-            seen.add(norm_sent)
-            sentences.append(norm_sent)
-    return sentences
-
-
-def train_spm_tokenizer_from_cli(
-    input_path: Path,
-    output_path: Path,
-    vocab_size: int = 32000,
-    model_type: str = "unigram",
-    character_coverage: float = 0.9995,
-    byte_fallback: bool = True,
-    use_mt_fallback: bool = False,
-) -> Path:
-    """CLI 입력 경로에서 한국어 문장을 추출하여 SentencePiece(`.model`) 토크나이저를 학습·저장합니다."""
-    sentences = extract_korean_sentences_from_path(
-        input_path=input_path,
-        use_mt_fallback=use_mt_fallback,
-    )
-    if not sentences:
-        raise ValueError(f"입력 경로에서 유효한 한국어 문장을 찾지 못했습니다: {input_path}")
-    saved_path = train_korean_sentencepiece(
-        sentences=sentences,
-        output_model_path=output_path,
-        vocab_size=vocab_size,
-        character_coverage=character_coverage,
-        model_type=model_type,
-        byte_fallback=byte_fallback,
-    )
-    proc = load_korean_tokenizer(saved_path)
-    print(
-        f"[Done] SentencePiece 토크나이저 저장 완료: {saved_path} "
-        f"(문장 수={len(sentences)}, vocab_size={proc.GetPieceSize()}, model_type={model_type})"
-    )
-    return saved_path
-
-
-def run_tokenizer_self_test() -> None:
-    """한국어 SentencePiece 토크나이저의 학습·특수 토큰 규격·바이트 폴백·무손실 복원을 검증합니다."""
-    sample_corpus = [
-        "안녕하세요, 국제 학술대회 동시통역 시스템 테스트입니다.",
-        "인공지능 기반 실시간 음성 번역 모델은 낮은 지연시간과 높은 정확도를 목표로 합니다.",
-        "영어 발화가 끝나기 전에 한국어 번역 토큰과 음성을 스트리밍으로 생성합니다.",
-        "실시간 동시통역에서는 문맥을 파악하며 자연스러운 한국어 어순으로 번역해야 합니다.",
-        "강화학습을 통해 지연시간과 번역 품질 사이의 균형을 스스로 최적화합니다.",
-        "방송 콘텐츠와 강연 음성의 다양한 화자 특성을 반영하여 자연스럽게 발화합니다.",
-    ] * 10
-
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        model_path = train_korean_sentencepiece(
-            sentences=sample_corpus,
-            output_model_path=Path(tmp_dir) / "self_test_ko.model",
-            vocab_size=400,
-            model_type="unigram",
-            byte_fallback=True,
-        )
-        tok = load_korean_tokenizer(model_path)
-
-        test_sentences = [
-            "안녕하세요, 실시간 동시통역 테스트입니다!",
-            "미등록 한자(韓英)와 이모지(🚀) 및 숫자 2026도 무손실 복원됩니다.",
-        ]
-
-        print(
-            f"[Self-Test] SentencePiece 학습·로드 완료 "
-            f"(vocab_size={tok.GetPieceSize()}, path={model_path.name})"
-        )
-        assert (
-            tok.unk_id() == TEXT_UNK_ID
-            and tok.bos_id() == SPM_BOS_ID
-            and tok.eos_id() == TEXT_EOS_ID
-            and tok.pad_id() == TEXT_PAD_ID
-        )
-
-        for sent in test_sentences:
-            ids = list(tok.EncodeAsIds(sent))
-            pieces = list(tok.EncodeAsPieces(sent))
-            decoded = tok.DecodeIds(ids)
-            assert TEXT_UNK_ID not in ids
-            assert all(tid not in (TEXT_EOS_ID, TEXT_PAD_ID) for tid in ids)
-            assert normalize_korean_text(decoded) == normalize_korean_text(sent)
-            print(f"  - 원문: {sent}")
-            print(
-                f"    서브워드({len(pieces)}개): {pieces[:12]}"
-                f"{' ...' if len(pieces) > 12 else ''}"
-            )
-            print(f"    복원: {decoded}")
-
-    print("[OK] 한국어 SentencePiece 토크나이저 무결성 검증 통과!")

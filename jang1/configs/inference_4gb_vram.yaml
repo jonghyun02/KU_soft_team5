@@ -1,29 +1,34 @@
+# ============================================================================
+# [EN -> KO 전용] 로컬 4GB VRAM 추론 환경 최적화 설정 (v2.1 — 번역 & 음색 고도화판)
+# 파이프라인 고정 방향: 영어(en) 강의/인터뷰 원본 영상 -> 한국어(ko) 원화자 음색 더빙
+# ============================================================================
+
 hardware_profile:
   name: "local_4gb_vram_en2ko_inference_v2_1"
-  source_lang: "en"
-  target_lang: "ko"
-  max_vram_budget_mb: 3400
-  strict_sequential_unload: true
-  execution_mode: "batch_ping_pong"
+  source_lang: "en"                  # 원본 음성 언어: 영어(English) 고정
+  target_lang: "ko"                  # 더빙 목표 언어: 한국어(Korean) 고정
+  max_vram_budget_mb: 3400           # 4096MB 중 OS 예약 제외 안전 상한선
+  strict_sequential_unload: true     # 각 Stage 완료 즉시 모델 CPU 이동 + gc.collect + empty_cache
+  execution_mode: "batch_ping_pong"  # LLM, TTS, RVC를 절대 동시에 올리지 않고 배치 단위로 교차 스왑
 
 stage0_media:
-  sample_rate_high: 44100
-  sample_rate_stt: 16000
-  video_codec: "copy"
+  sample_rate_high: 44100            # Demucs 및 무손실 참조 음성 추출/최종 믹싱용 고음질 샘플레이트
+  sample_rate_stt: 16000             # VAD / 영어 STT / Diarization 전용 샘플레이트
+  video_codec: "copy"                # 무손실 비디오 스트림 복사 (VRAM/CPU 소모 0)
   audio_output_bitrate: "256k"
 
 stage1_preprocess:
   separation:
     engine: "demucs"
-    model_name: "htdemucs"
+    model_name: "htdemucs"           # 단일 htdemucs 사용
     device: "cuda"
-    fp16: true
-    segment_sec: 7.0
+    fp16: true                       # 반정밀도로 VRAM 50% 절감
+    segment_sec: 7.0                 # 7.0초 청크 분할 (Peak VRAM ~1.45GB 고정)
     shifts: 0
     overlap: 0.25
   vad:
     engine: "silero_vad_onnx"
-    device: "cpu"
+    device: "cpu"                    # ONNX CPU 구동 (VRAM 0MB)
     threshold: 0.45
     min_speech_duration_ms: 250
     min_silence_duration_ms: 400
@@ -31,67 +36,108 @@ stage1_preprocess:
     engine: "ecapa_tdnn_spectral"
     model_source: "speechbrain/spkrec-ecapa-voxceleb"
     device: "cuda"
-    fp16: true
+    fp16: true                       # Peak VRAM ~0.75GB
     max_speakers: 3
 
 stage2_stt_and_ref:
   stt:
     engine: "faster_whisper"
-    model_size: "large-v3-turbo"
+    model_size: "large-v3-turbo"     # 영어 강의 인식률 최상위 + 3배 빠른 속도
     language: "en"
     device: "cuda"
-    compute_type: "int8_float16"
+    compute_type: "int8_float16"     # INT8 양자화로 Peak VRAM ~2.35GB 달성
     beam_size: 3
     word_timestamps: true
     vad_filter: true
   sentence_merger:
-    max_pause_gap_sec: 0.75
+    max_pause_gap_sec: 0.75          # 영어-한국어 어순 차이(SVO -> SOV) 극복을 위해 완결 문장으로 병합
     max_segment_duration_sec: 12.0
-    trailing_buffer_ratio: 0.5
+    trailing_buffer_ratio: 0.5       # 뒤따르는 무음 구간의 50%를 한국어 발화 허용 시간(T_allow)에 편입
     max_trailing_buffer_sec: 0.6
   auto_ref_selector:
-    min_duration_sec: 4.0
+    min_duration_sec: 4.0            # 4~9초 클린 발화 클립 선택
     max_duration_sec: 9.0
     min_snr_db: 18.0
-    top_k_multi_refs: 3
-    prefer_raw_unseparated_audio: true
-    min_raw_sir_db: 22.0
+    top_k_multi_refs: 3              # 🔥 [음색 고도화 1] 단일 참조 대신 상위 3개 클린 구간 멀티 레퍼런스 추출 (음색 평균화)
+    prefer_raw_unseparated_audio: true # 🔥 [음색 고도화 2] BGM이 거의 없는 구간(SIR >= 22dB)은 Demucs 고주파 손실이 없는 raw_44k.wav 원본 파형에서 직접 추출
+    min_raw_sir_db: 22.0             # 보컬 대 배경음 에너지 비율(Signal-to-Interference Ratio) 임계값
 
 stage3_translator:
   direction: "en_to_ko"
   engine: "llama_cpp_gguf"
-  model_path: "models/qwen2.5-3b-en2ko-dubbing.Q4_K_M.gguf"
-  fallback_7b_model_path: "models/exaone-3.5-7.8b-instruct.Q4_K_M.gguf"
+  # [ipynb 파인튜닝 LLM 최우선 로드]
+  # `notebooks/colab_t4_train_llm.ipynb`에서 학습/추출한 GGUF(또는 LoRA) 가중치를 최우선 사용합니다.
+  # - 7B v3 학습 모델: 로컬 4GB GPU는 n_gpu_layers=22 부분 오프로딩(~2.5GB), Colab T4(15GB)는 전 레이어(-1) 자동 적용
+  # - 3B 학습 모델: 전 레이어(-1) GPU 로드 (구형 1-Step 3B 모델 감지 시 학습 포맷 자동 매칭)
+  model_path: "models/qwen2.5-7b-en2ko-dubbing-v3.Q4_K_M.gguf"
+  fallback_trained_gguf_paths:
+    - "models/qwen2.5-3b-en2ko-dubbing-v3.Q4_K_M.gguf"
+    - "models/qwen2.5-3b-en2ko-dubbing.Q4_K_M.gguf"
+  # 파인튜닝 GGUF 대신 LoRA 어댑터(adapter_config.json)만 있을 때 PyTorch CUDA 4-bit NF4 + LoRA 자동 결합
+  use_lora: true
+  lora_dir: "models"
+  base_hf_model_id: "Qwen/Qwen2.5-7B-Instruct"
+  # 외부 미학습 폴백 모델은 학습 모델이 아예 없을 때만 사용 (기본 자동 다운로드 비활성화)
+  fallback_7b_model_path: ""
+  auto_download_7b_gguf: false
   n_gpu_layers: -1
   partial_gpu_layers_for_7b: 22
   n_ctx: 2048
+  # 프롬프트 모드: "auto" (v3 학습 모델은 2-Step 체인, 구형 1-Step 3B 모델은 학습 포맷 자동 매칭)
+  prompt_style: "auto"
   two_step_translation_chain: true
+  skip_step2_if_draft_fits: true     # Step 1 문맥 초안이 이미 목표 길이(0.82x~1.15x) 이내면 불필요한 패러프레이징 생략
   sliding_window_context_sentences: 2
   korean_syllable_rate_per_sec: 4.9
   syllable_rate_per_sec:
     ko: 4.9
+  # PS-TTS v3.0 Zero-VRAM 리랭커 (의미 보존 S_sem 최우선: 0.35 / 0.10 / 0.55 + Step 1 초안 의미 정합도 검증)
   pstts_reranker:
     enabled: true
     num_candidates: 3
-    mode: "closeup_interview"
+    mode: "translation_first"
 
 stage4_tts_and_sync:
   tts:
+    # [ipynb 파인튜닝 GPT-SoVITS v2 최우선 로드]
+    # `notebooks/colab_t4_train_tts.ipynb`에서 학습/추출한 v2 가중치(speaker_v2_*.pth / .ckpt)를 최우선 사용합니다.
+    # (아직 학습 가중치 파일이 없는 경우에만 공식 v2 프리트레인 Zero-shot으로 안전 폴백)
     engine: "gpt_sovits_v2"
     prompt_lang: "en"
     text_lang: "ko"
     device: "cuda"
-    is_half: true
-    cnhubert_device: "cuda"
-    gpt_weights_path: "models/speaker_gpt_fp16.ckpt"
-    sovits_weights_path: "models/speaker_sovits_fp16.pth"
+    is_half: true                    # FP16 추론 필수 (GPT-SoVITS v2 Peak ~1.6~2.5GB)
+    vram_budget_mb: 3200
+    speed_factor: 1.0
+    # --- [1] GPT-SoVITS v2 설정 (공식 api_v2.py 또는 in-process TTS_infer_pack) ---
+    mode: "auto"                     # "auto" (API 서버 우선 -> 없으면 in_process) | "api" | "in_process"
+    api_url: "http://127.0.0.1:9880"
+    repo_dir: "third_party/GPT-SoVITS"
+    auto_spawn_api_server: false     # true 설정 시 Stage 4-A 동안만 api_v2.py 자동 기동 후 종료하여 VRAM 회수
+    tts_infer_yaml: "GPT_SoVITS/configs/tts_infer.yaml"
+    gpt_weights_path: "models/speaker_v2_gpt_fp16.ckpt"
+    sovits_weights_path: "models/speaker_v2_sovits_fp16.pth"
+    text_split_method: "cut5"
+    # 원화자 음색 이탈 방지용 저온(Low-Temperature) 샘플링 파라미터
     temperature: 0.65
     top_p: 0.75
     top_k: 8
-    use_multi_ref_averaging: true
+    use_multi_ref_averaging: true    # Stage 2 Top-3 참조 음성을 aux_ref_audio_paths로 전달
+    # --- [2] CosyVoice2-0.5B 설정 (engine: "cosyvoice2" 선택 시 사용) ---
+    cosyvoice_repo_dir: "third_party/CosyVoice"
+    cosyvoice_model_dir: "models/CosyVoice2-0.5B"
+    load_jit: false
+    load_trt: false
+    # --- [3] XTTS-v2 설정 (engine: "xtts_v2" 선택 시 사용) ---
+    xtts_model_name: "tts_models/multilingual/multi-dataset/xtts_v2"
+    # --- [4] Chatterbox Multilingual 설정 (engine: "chatterbox_multilingual" 선택 시 사용) ---
+    exaggeration: 0.45
+    cfg_weight: 0.50
+  # Stage 4-B: RVC v2 (선택 사항 — 실제 학습된 RVC .pth 파일과 rvc-python이 있을 때만 활성화)
+  # 실제 Zero-shot 음성 복제 엔진(GPT-SoVITS v2 / CosyVoice2 / XTTS-v2)만으로도 원화자 음색이 복제되므로 기본값은 false 권장
   rvc_refiner:
-    enabled: true
-    device: "cuda"
+    enabled: false
+    device: "cuda:0"
     is_half: true
     model_path: "models/speaker_rvc_v2_fp16.pth"
     index_path: "models/speaker_rvc_v2.index"
@@ -105,7 +151,7 @@ stage4_tts_and_sync:
     hard_cap_max_speed: 1.25
 
 stage5_post_mix:
-  device: "cpu"
+  device: "cpu"                      # 전 과정 CPU DSP 수행 (VRAM 0MB)
   time_stretch_engine: "pyrubberband"
   target_lufs: -16.0
   true_peak_dbtp: -1.5

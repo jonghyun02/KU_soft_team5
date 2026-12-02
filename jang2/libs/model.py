@@ -1,15 +1,18 @@
-"""EDarch 핵심 멀티스트림 트랜스포머 모델 및 한국어 어휘 어댑테이션 모듈."""
+"""EDarch 핵심 멀티스트림 동시통역 모델(Block-Causal Whisper + 사전학습 LLM Temporal + Depformer) 모듈."""
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
-from typing import Mapping, Optional
+from typing import Optional
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from libs.audio_encoder import (
+    AudioFrameProjector,
+    BlockCausalWhisperEncoder,
+)
 from libs.config import EDarchConfig
 from libs.layers import (
     LayerKVCache,
@@ -24,7 +27,7 @@ from libs.layers import (
 
 @dataclass
 class EDarchForwardOutput:
-    """지연 복원된 텍스트·오디오 로짓과 유효 프레임 마스크를 담는 순전파 결과 데이터클래스입니다."""
+    """지연 복원된 한국어 텍스트·오디오 로짓과 유효 프레임 마스크를 담는 순전파 결과 데이터클래스입니다."""
 
     text_logits: torch.Tensor
     text_mask: torch.Tensor
@@ -60,16 +63,32 @@ def _mask_logits_top_k_with_targets(
 
 
 class EDarchModel(nn.Module):
-    """시간축 Temporal Transformer와 깊이축 Depformer를 결합한 영-한 동시통역 멀티스트림 신경망입니다."""
+    """Block-Causal Whisper 인코더, 사전학습 영·한 LLM(Temporal) 및 Depformer를 결합한 실시간 동시통역 신경망입니다."""
 
     def __init__(self, cfg: EDarchConfig):
-        """설정에 따라 멀티스트림 임베딩, 화자 조건화기, Temporal Transformer 및 Depformer를 초기화합니다."""
+        """설정에 따라 Whisper 소스 인코더·어댑터, 타깃 멀티스트림 임베딩, Temporal LLM 및 Depformer를 초기화합니다."""
         super().__init__()
         self.cfg = cfg
-
-        self.train_dep_q = cfg.n_q if cfg.train_on_source_audio else cfg.dep_q
+        self.train_dep_q = cfg.dep_q
         self._suppress_early_eos: bool = False
 
+        # 귀: 사전학습 Block-Causal Whisper 인코더 + 50Hz->12.5Hz 어댑터
+        self.src_audio_encoder = BlockCausalWhisperEncoder(
+            num_mel_bins=cfg.src_audio_num_mels,
+            d_model=cfg.src_audio_encoder_dim,
+            encoder_layers=cfg.src_audio_encoder_layers,
+            encoder_attention_heads=cfg.src_audio_encoder_heads,
+            encoder_ffn_dim=cfg.src_audio_encoder_ffn_dim,
+            max_source_positions=cfg.src_audio_max_source_positions,
+            chunk_frames_12_5hz=cfg.src_audio_chunk_frames,
+        )
+        self.src_audio_projector = AudioFrameProjector(
+            in_dim=cfg.src_audio_encoder_dim,
+            out_dim=cfg.dim,
+            norm_eps=cfg.norm_eps,
+        )
+
+        # 타깃 한국어 텍스트·오디오 임베딩 및 화자 유사도 조건화기
         self.text_emb = LowRankScaledEmbedding(
             cfg.text_card + 1, cfg.dim, zero_idx=cfg.zero_token_id
         )
@@ -78,11 +97,12 @@ class EDarchModel(nn.Module):
                 LowRankScaledEmbedding(
                     cfg.audio_card + 1, cfg.dim, zero_idx=cfg.zero_token_id
                 )
-                for _ in range(cfg.n_q)
+                for _ in range(cfg.dep_q)
             ]
         )
         self.speaker_cond = SpeakerSimilarityConditioner(cfg.num_speaker_sim_bins, cfg.dim)
 
+        # 뇌: 사전학습 영·한 LLM 기반 Temporal Transformer
         self.temporal_transformer = StreamingTransformerStack(
             num_layers=cfg.num_layers,
             dim=cfg.dim,
@@ -93,26 +113,17 @@ class EDarchModel(nn.Module):
             max_context=cfg.context_frames,
             step_schedule=None,
             norm_eps=cfg.norm_eps,
+            num_kv_heads=cfg.effective_num_kv_heads,
+            head_dim=cfg.effective_head_dim,
+            qkv_bias=cfg.qkv_bias,
+            qk_norm=cfg.qk_norm,
         )
         self.out_norm = RMSNormFP32(cfg.dim, eps=cfg.norm_eps)
         self.text_linear = nn.Linear(cfg.dim, cfg.text_card, bias=False)
 
-        if len(cfg.depformer_weights_schedule) != cfg.num_codebooks_per_stream:
-            raise ValueError(
-                f"depformer_weights_schedule 길이({len(cfg.depformer_weights_schedule)})가 "
-                f"num_codebooks_per_stream({cfg.num_codebooks_per_stream})과 다릅니다."
-            )
-
-        if cfg.train_on_source_audio:
-            offset = max(cfg.depformer_weights_schedule) + 1
-            full_schedule = cfg.depformer_weights_schedule + [
-                offset + s for s in cfg.depformer_weights_schedule
-            ]
-        else:
-            full_schedule = list(cfg.depformer_weights_schedule)
-        self.dep_schedule = full_schedule
-
-        num_proj_weights = max(full_schedule) + 1
+        # 입: 타깃 한국어 Mimi 오디오 코드북(0..Q-1) 생성용 Depformer
+        self.dep_schedule = list(cfg.depformer_weights_schedule)
+        num_proj_weights = max(self.dep_schedule) + 1
         self.depformer_in = nn.ModuleList(
             [
                 nn.Linear(cfg.dim, cfg.depformer_dim, bias=False)
@@ -133,7 +144,7 @@ class EDarchModel(nn.Module):
                     zero_idx=cfg.zero_token_id,
                     low_rank=cfg.depformer_low_rank_emb,
                 )
-                for _ in range(self.train_dep_q - 1)
+                for _ in range(cfg.dep_q - 1)
             ]
         )
         self.depformer = StreamingTransformerStack(
@@ -143,53 +154,23 @@ class EDarchModel(nn.Module):
             dim_feedforward=cfg.depformer_dim_feedforward,
             use_rope=False,
             max_context=None,
-            step_schedule=full_schedule,
+            step_schedule=self.dep_schedule,
             norm_eps=cfg.norm_eps,
         )
         self.depformer_linears = nn.ModuleList(
             [
                 nn.Linear(cfg.depformer_dim, cfg.audio_card, bias=False)
-                for _ in range(self.train_dep_q)
+                for _ in range(cfg.dep_q)
             ]
         )
 
-    def load_state_dict_for_inference(self, state_dict: Mapping[str, torch.Tensor]) -> None:
-        """소스 오디오 보조 손실이 포함된 체크포인트에서 추론용 타깃 스트림 가중치만 선별해 로드합니다."""
-        if self.cfg.train_on_source_audio:
-            self.load_state_dict(state_dict, strict=True)
-            return
-
-        q = self.cfg.dep_q
-        base_proj_count = max(self.cfg.depformer_weights_schedule) + 1
-        filtered: dict[str, torch.Tensor] = {}
-
-        for key, val in state_dict.items():
-            parts = key.split(".")
-            if parts[0] == "depformer_in" and int(parts[1]) >= base_proj_count:
-                continue
-            if parts[0] == "depformer_audio_embs" and int(parts[1]) >= q - 1:
-                continue
-            if parts[0] == "depformer_linears" and int(parts[1]) >= q:
-                continue
-            if (
-                parts[0] == "depformer"
-                and len(parts) >= 6
-                and parts[1] == "layers"
-                and parts[4] in ("linears", "ffns")
-                and int(parts[5]) >= base_proj_count
-            ):
-                continue
-            filtered[key] = val
-
-        self.load_state_dict(filtered, strict=True)
-
     def get_initial_tokens(self, batch_size: int, device: torch.device) -> torch.Tensor:
-        """시퀀스 시작 시 모든 텍스트·오디오 스트림에 공급할 BOS 토큰 텐서를 생성합니다."""
+        """시퀀스 시작 시 타깃 텍스트·오디오 스트림(`1 + Q`)에 공급할 BOS 토큰 텐서를 생성합니다."""
         t_bos = torch.full(
             (batch_size, 1, 1), self.cfg.text_bos_id, dtype=torch.long, device=device
         )
         a_bos = torch.full(
-            (batch_size, self.cfg.n_q, 1),
+            (batch_size, self.cfg.dep_q, 1),
             self.cfg.audio_bos_id,
             dtype=torch.long,
             device=device,
@@ -201,20 +182,85 @@ class EDarchModel(nn.Module):
         self._suppress_early_eos = enabled
 
     def set_gradient_checkpointing(self, enabled: bool = True) -> None:
-        """Temporal Transformer와 Depformer 양쪽에 Activation Checkpointing 활성 여부를 설정합니다."""
+        """Temporal Transformer, Depformer 및 Whisper 소스 인코더에 Activation Checkpointing 활성 여부를 설정합니다."""
         self.temporal_transformer.gradient_checkpointing = enabled
         self.depformer.gradient_checkpointing = enabled
+        self.src_audio_encoder.gradient_checkpointing = enabled
+
+    def get_llm_backbone_param_ids(self, include_text_io: bool = True) -> set[int]:
+        """사전학습 LLM 백본(Temporal Transformer·정규화·선택적 텍스트 임베딩/헤드) 파라미터 ID 집합을 반환합니다."""
+        modules: list[nn.Module] = [self.temporal_transformer, self.out_norm]
+        if include_text_io:
+            modules.extend([self.text_emb, self.text_linear])
+        return {id(p) for mod in modules for p in mod.parameters()}
+
+    def get_audio_encoder_param_ids(self) -> set[int]:
+        """사전학습 소스 오디오 인코더(Whisper) 파라미터 ID 집합을 반환합니다."""
+        return {id(p) for p in self.src_audio_encoder.parameters()}
+
+    def set_training_stage_freeze(
+        self,
+        freeze_llm: bool = False,
+        unfreeze_audio_encoder_layers: int = 0,
+        freeze_text_io: bool = False,
+    ) -> tuple[int, int]:
+        """2단계 학습 전략에 따라 LLM 백본 및 Whisper 인코더 동결/해제 상태를 일괄 설정하고 `(학습가능, 전체)` 파라미터 수를 반환합니다."""
+        for p in self.parameters():
+            p.requires_grad_(True)
+        if freeze_llm:
+            targets: list[nn.Module] = [self.temporal_transformer, self.out_norm]
+            if freeze_text_io:
+                targets.extend([self.text_emb, self.text_linear])
+            for mod in targets:
+                for p in mod.parameters():
+                    p.requires_grad_(False)
+        self.src_audio_encoder.set_trainable_top_layers(
+            0 if freeze_llm else unfreeze_audio_encoder_layers
+        )
+        trainable = sum(p.numel() for p in self.parameters() if p.requires_grad)
+        total = sum(p.numel() for p in self.parameters())
+        return trainable, total
+
+    def encode_source_mel(
+        self,
+        src_mel: torch.Tensor,
+        target_frames: int,
+    ) -> torch.Tensor:
+        """소스 영어 Log-Mel `[B, n_mels, T_mel]`을 Block-Causal Whisper + Projector로 12.5Hz `[B, T, D]` 특징으로 인코딩합니다."""
+        ref_param = next(self.src_audio_encoder.parameters())
+        mel_in = src_mel.to(device=ref_param.device, dtype=ref_param.dtype)
+        enc_50 = self.src_audio_encoder(mel_in, use_block_causal=True)
+        proj = self.src_audio_projector(enc_50)
+        t_proj = int(proj.shape[1])
+        if t_proj > target_frames:
+            proj = proj[:, :target_frames, :]
+        elif t_proj < target_frames:
+            proj = F.pad(proj, (0, 0, 0, target_frames - t_proj))
+        return proj
+
+    def _shift_source_emb_with_bos(self, raw_src_emb: torch.Tensor) -> torch.Tensor:
+        """지연 입력 `delayed_with_bos[:, :, :-1]` 규격에 맞춰 소스 연속 특징을 1프레임 우측 시프트하고 앞에 BOS를 붙입니다."""
+        bsz, seq_len, _ = raw_src_emb.shape
+        bos = self.src_audio_projector.bos_emb.expand(bsz, 1, -1).to(
+            device=raw_src_emb.device, dtype=raw_src_emb.dtype
+        )
+        if seq_len <= 1:
+            return bos[:, :seq_len, :]
+        return torch.cat([bos, raw_src_emb[:, :-1, :]], dim=1)
 
     def forward_temporal(
         self,
         seq_codes: torch.Tensor,
         cond_emb: Optional[torch.Tensor] = None,
         kv_caches: Optional[list[LayerKVCache]] = None,
+        src_audio_emb: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """모든 스트림 임베딩 합을 Temporal Transformer에 통과시켜 은닉 상태 `z_t`와 텍스트 로짓을 계산합니다."""
+        """타깃 텍스트·오디오 임베딩과 영어 Whisper 연속 특징을 합산해 Temporal LLM에 통과시켜 `z_t`와 텍스트 로짓을 계산합니다."""
         x = self.text_emb(seq_codes[:, 0, :])
-        for q_idx in range(self.cfg.n_q):
+        for q_idx in range(self.cfg.dep_q):
             x = x + self.audio_embs[q_idx](seq_codes[:, 1 + q_idx, :])
+        if src_audio_emb is not None:
+            x = x + src_audio_emb.to(dtype=x.dtype)
         if cond_emb is not None:
             x = x + cond_emb.to(dtype=x.dtype)
 
@@ -226,9 +272,9 @@ class EDarchModel(nn.Module):
     def forward_depformer_parallel(
         self, target_delayed_codes: torch.Tensor, z_t: torch.Tensor
     ) -> torch.Tensor:
-        """학습 및 로그 확률 평가 시 모든 시간 프레임과 코드북 스텝을 병렬로 Depformer에 통과시킵니다."""
+        """학습 및 로그 확률 평가 시 모든 시간 프레임과 타깃 코드북 스텝을 병렬로 Depformer에 통과시킵니다."""
         bsz, _, seq_len = target_delayed_codes.shape
-        ka = self.train_dep_q
+        ka = self.cfg.dep_q
         proj_cache: dict[int, torch.Tensor] = {}
         step_inputs = []
         for cb in range(ka):
@@ -263,7 +309,7 @@ class EDarchModel(nn.Module):
         z_t_step: torch.Tensor,
         dep_kv_caches: list[LayerKVCache],
     ) -> torch.Tensor:
-        """스트리밍 추론 시 단일 시간 프레임 내에서 지정된 코드북 인덱스의 로짓을 순차 계산합니다."""
+        """스트리밍 추론 시 단일 시간 프레임 내에서 지정된 타깃 코드북 인덱스의 로짓을 순차 계산합니다."""
         proj_idx = self.dep_schedule[cb_index]
         h = self.depformer_in[proj_idx](z_t_step)
         tok_in = prev_token.unsqueeze(1)
@@ -278,15 +324,20 @@ class EDarchModel(nn.Module):
     def _forward_delayed(
         self,
         codes: torch.Tensor,
+        src_mel: Optional[torch.Tensor] = None,
         speaker_sim_bins: Optional[torch.Tensor] = None,
         cfg_dropout_prob: float = 0.1,
+        precomputed_src_emb: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """지연 공간(Delayed Space)에서 Temporal 및 병렬 Depformer 순전파를 수행합니다."""
-        bsz, num_streams, _ = codes.shape
+        """지연 공간(Delayed Space)에서 Whisper 인코더, Temporal LLM 및 병렬 Depformer 순전파를 수행합니다."""
+        bsz, num_streams, seq_len = codes.shape
         if num_streams != self.cfg.total_streams:
-            raise ValueError(
-                f"입력 스트림 수({num_streams})가 설정값({self.cfg.total_streams})과 다릅니다."
-            )
+            if num_streams == 1 + 2 * self.cfg.dep_q:
+                codes = codes[:, : self.cfg.total_streams, :]
+            else:
+                raise ValueError(
+                    f"입력 스트림 수({num_streams})가 설정값({self.cfg.total_streams})과 다릅니다."
+                )
 
         initial = self.get_initial_tokens(bsz, codes.device)
         delayed = delay_sequence(
@@ -306,66 +357,55 @@ class EDarchModel(nn.Module):
                 )
             cond_emb = self.speaker_cond(bins)
 
+        raw_src = precomputed_src_emb
+        if raw_src is None:
+            if src_mel is None:
+                raise ValueError(
+                    "풀 사전학습 하이브리드 EDarchModel에는 영어 입력 src_mel 텐서가 필수입니다."
+                )
+            raw_src = self.encode_source_mel(src_mel, target_frames=seq_len)
+        shifted_src_emb = self._shift_source_emb_with_bos(raw_src)
+
         z_t, delayed_text_logits = self.forward_temporal(
-            delayed_with_bos[:, :, :-1], cond_emb=cond_emb, kv_caches=None
+            delayed_with_bos[:, :, :-1],
+            cond_emb=cond_emb,
+            kv_caches=None,
+            src_audio_emb=shifted_src_emb,
         )
 
         dep_target_inputs = delayed_with_bos[:, :, 1:]
-        delayed_audio_logits = self.forward_depformer_parallel(
-            dep_target_inputs, z_t
-        )
+        delayed_audio_logits = self.forward_depformer_parallel(dep_target_inputs, z_t)
 
-        q_dep = self.cfg.dep_q
-        tgt_step_valid = (
-            (dep_target_inputs[:, :q_dep, :] != self.cfg.zero_token_id)
+        dep_step_valid = (
+            (dep_target_inputs[:, : self.cfg.dep_q, :] != self.cfg.zero_token_id)
             .long()
             .cumprod(dim=1)
             .bool()
         )
-        if self.train_dep_q > q_dep:
-            src_extra = self.train_dep_q - q_dep
-            is_text_only = (
-                codes[:, 1:2, :1] == self.cfg.zero_token_id
-                if codes.shape[2] > 0
-                else torch.zeros((bsz, 1, 1), dtype=torch.bool, device=codes.device)
-            )
-            src_first_ok = torch.where(
-                is_text_only,
-                dep_target_inputs[:, :1, :] != self.cfg.zero_token_id,
-                tgt_step_valid[:, -1:, :]
-                & (dep_target_inputs[:, q_dep : q_dep + 1, :] != self.cfg.zero_token_id),
-            )
-            if src_extra > 1:
-                src_rest_ok = (
-                    dep_target_inputs[:, q_dep + 1 : self.train_dep_q, :]
-                    != self.cfg.zero_token_id
-                )
-                src_chain = torch.cat([src_first_ok, src_rest_ok], dim=1)
-            else:
-                src_chain = src_first_ok
-            src_step_valid = src_chain.long().cumprod(dim=1).bool()
-            dep_step_valid = torch.cat([tgt_step_valid, src_step_valid], dim=1)
-        else:
-            dep_step_valid = tgt_step_valid
         return delayed_text_logits, delayed_audio_logits, dep_target_inputs, dep_step_valid
 
     def forward(
         self,
         codes: torch.Tensor,
+        src_mel: Optional[torch.Tensor] = None,
         speaker_sim_bins: Optional[torch.Tensor] = None,
         cfg_dropout_prob: float = 0.1,
     ) -> EDarchForwardOutput:
-        """멀티스트림 입력에 대해 시간축 지연이 복원된 텍스트·오디오 로짓과 마스크를 반환합니다."""
+        """멀티스트림 입력과 영어 `src_mel`에 대해 지연 복원된 한국어 텍스트·오디오 로짓과 마스크를 반환합니다."""
         (
             delayed_text_logits,
             delayed_audio_logits,
             _,
             dep_step_valid,
         ) = self._forward_delayed(
-            codes, speaker_sim_bins=speaker_sim_bins, cfg_dropout_prob=cfg_dropout_prob
+            codes,
+            src_mel=src_mel,
+            speaker_sim_bins=speaker_sim_bins,
+            cfg_dropout_prob=cfg_dropout_prob,
         )
+        tgt_codes = codes[:, : self.cfg.total_streams, :]
 
-        audio_delays = self.cfg.delays[1 : 1 + self.train_dep_q]
+        audio_delays = self.cfg.delays[1 : 1 + self.cfg.dep_q]
         audio_logits, audio_mask = undelay_sequence(audio_delays, delayed_audio_logits)
         undelayed_dep_valid, _ = undelay_sequence(
             audio_delays, dep_step_valid.unsqueeze(-1)
@@ -373,13 +413,13 @@ class EDarchModel(nn.Module):
         audio_mask = (
             audio_mask
             & undelayed_dep_valid.squeeze(-1)
-            & (codes[:, 1 : 1 + self.train_dep_q, :] != self.cfg.zero_token_id)
+            & (tgt_codes[:, 1 : 1 + self.cfg.dep_q, :] != self.cfg.zero_token_id)
         )
 
         text_logits, text_mask = undelay_sequence(
             self.cfg.delays[:1], delayed_text_logits
         )
-        text_mask = text_mask & (codes[:, :1, :] != self.cfg.zero_token_id)
+        text_mask = text_mask & (tgt_codes[:, :1, :] != self.cfg.zero_token_id)
 
         return EDarchForwardOutput(
             text_logits=text_logits,
@@ -396,16 +436,19 @@ class EDarchModel(nn.Module):
         pad_text_weight: float = 0.10,
         eos_text_weight: float = 1.5,
         semantic_audio_weight: float = 10.0,
-        source_audio_weight: float = 0.05,
+        src_mel: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        """Stage 1 지도학습을 위해 동적 PAD 빈도 정규화가 적용된 텍스트·오디오 손실을 계산합니다."""
+        """Stage 1 지도학습을 위해 동적 PAD 빈도 정규화가 적용된 한국어 텍스트·오디오 손실을 계산합니다."""
         (
             delayed_text_logits,
             delayed_audio_logits,
             dep_target_inputs,
             dep_step_valid,
         ) = self._forward_delayed(
-            codes, speaker_sim_bins=speaker_sim_bins, cfg_dropout_prob=cfg_dropout_prob
+            codes,
+            src_mel=src_mel,
+            speaker_sim_bins=speaker_sim_bins,
+            cfg_dropout_prob=cfg_dropout_prob,
         )
         seq_len = codes.shape[2]
         s_idx = torch.arange(seq_len, device=codes.device).view(1, 1, seq_len)
@@ -455,24 +498,22 @@ class EDarchModel(nn.Module):
             text_loss = delayed_text_logits.float().sum() * 0.0
 
         q_dep = self.cfg.dep_q
-        cb_weights = torch.ones(self.train_dep_q, device=codes.device, dtype=torch.float32)
+        cb_weights = torch.ones(q_dep, device=codes.device, dtype=torch.float32)
         cb_weights[0] = semantic_audio_weight
-        if self.train_dep_q > q_dep:
-            cb_weights[q_dep:] = source_audio_weight
 
         audio_delays = torch.tensor(
-            self.cfg.delays[1 : 1 + self.train_dep_q],
+            self.cfg.delays[1 : 1 + q_dep],
             device=codes.device,
             dtype=torch.long,
-        ).view(1, self.train_dep_q, 1)
-        a_targets_grid = dep_target_inputs[:, 1 : 1 + self.train_dep_q, :]
+        ).view(1, q_dep, 1)
+        a_targets_grid = dep_target_inputs[:, 1 : 1 + q_dep, :]
         a_mask = (
             (s_idx >= audio_delays)
             & dep_step_valid
             & (a_targets_grid >= 0)
             & (a_targets_grid < self.cfg.audio_card)
         )
-        a_weight_grid = cb_weights.view(1, self.train_dep_q, 1).expand_as(a_mask)
+        a_weight_grid = cb_weights.view(1, q_dep, 1).expand_as(a_mask)
         a_targets = a_targets_grid[a_mask]
         a_logits = delayed_audio_logits[a_mask]
         a_weights = a_weight_grid[a_mask]
@@ -502,12 +543,17 @@ class EDarchModel(nn.Module):
         top_k_audio: int = 0,
         eos_suppress_steps: int = 0,
         cfg_coef: float = 1.0,
+        src_mel: Optional[torch.Tensor] = None,
     ) -> EDarchSequenceLogProbs:
         """롤아웃 샘플링 조건(온도·Top-k·조기 EOS 억제·CFG)과 정합된 토큰 로그 확률을 추출합니다."""
         if temp_text <= 0.0 or temp_audio <= 0.0:
             raise ValueError(
                 f"temp_text({temp_text}) 및 temp_audio({temp_audio})는 양수여야 합니다."
             )
+        precomputed_src_emb: Optional[torch.Tensor] = None
+        if src_mel is not None:
+            precomputed_src_emb = self.encode_source_mel(src_mel, target_frames=int(codes.shape[2]))
+
         if cfg_coef != 1.0 and speaker_sim_bins is not None:
             (
                 cond_t_logits,
@@ -515,11 +561,17 @@ class EDarchModel(nn.Module):
                 dep_target_inputs,
                 dep_step_valid,
             ) = self._forward_delayed(
-                codes, speaker_sim_bins=speaker_sim_bins, cfg_dropout_prob=0.0
+                codes,
+                speaker_sim_bins=speaker_sim_bins,
+                cfg_dropout_prob=0.0,
+                precomputed_src_emb=precomputed_src_emb,
             )
             null_bins = torch.full_like(speaker_sim_bins, self.speaker_cond.null_idx)
             uncond_t_logits, uncond_a_logits, _, _ = self._forward_delayed(
-                codes, speaker_sim_bins=null_bins, cfg_dropout_prob=0.0
+                codes,
+                speaker_sim_bins=null_bins,
+                cfg_dropout_prob=0.0,
+                precomputed_src_emb=precomputed_src_emb,
             )
             t_logits_fp32 = uncond_t_logits.float() + cfg_coef * (
                 cond_t_logits.float() - uncond_t_logits.float()
@@ -534,7 +586,10 @@ class EDarchModel(nn.Module):
                 dep_target_inputs,
                 dep_step_valid,
             ) = self._forward_delayed(
-                codes, speaker_sim_bins=speaker_sim_bins, cfg_dropout_prob=0.0
+                codes,
+                speaker_sim_bins=speaker_sim_bins,
+                cfg_dropout_prob=0.0,
+                precomputed_src_emb=precomputed_src_emb,
             )
             t_logits_fp32 = delayed_text_logits.float()
             a_logits_fp32 = delayed_audio_logits.float()
@@ -578,12 +633,13 @@ class EDarchModel(nn.Module):
         )
         text_log_probs = t_logp_flat.view_as(t_targets_grid).masked_fill(~t_mask, 0.0)
 
+        q_dep = self.cfg.dep_q
         audio_delays = torch.tensor(
-            self.cfg.delays[1 : 1 + self.train_dep_q],
+            self.cfg.delays[1 : 1 + q_dep],
             device=codes.device,
             dtype=torch.long,
-        ).view(1, self.train_dep_q, 1)
-        a_targets_grid = dep_target_inputs[:, 1 : 1 + self.train_dep_q, :]
+        ).view(1, q_dep, 1)
+        a_targets_grid = dep_target_inputs[:, 1 : 1 + q_dep, :]
         a_mask = (
             (s_idx >= audio_delays)
             & dep_step_valid
@@ -612,92 +668,3 @@ class EDarchModel(nn.Module):
             audio_log_probs=audio_log_probs,
             audio_mask=a_mask,
         )
-
-
-def adapt_EDarch_for_korean_vocab(
-    model: EDarchModel,
-    new_ko_vocab_size: int,
-    preserve_special_tokens: bool = True,
-) -> EDarchModel:
-    """사전학습된 EDarchModel의 백본과 특수 토큰 가중치를 보존하며 한국어 어휘 크기에 맞게 텍스트 레이어를 교체합니다."""
-    cfg = model.cfg
-    min_vocab_size = max(cfg.text_eos_id, cfg.text_pad_id) + 1
-    if new_ko_vocab_size < min_vocab_size:
-        raise ValueError(
-            f"new_ko_vocab_size({new_ko_vocab_size})는 특수 토큰 ID(EOS={cfg.text_eos_id}, "
-            f"PAD={cfg.text_pad_id})를 포함할 수 있도록 최소 {min_vocab_size} 이상이어야 합니다."
-        )
-
-    old_bos_id = cfg.text_bos_id
-    old_text_emb = model.text_emb
-    old_text_linear = model.text_linear
-    old_dep_text_emb = model.depformer_text_emb
-
-    cfg.text_card = new_ko_vocab_size
-    new_bos_id = cfg.text_bos_id
-
-    device = old_text_emb.emb.weight.device
-    dtype = old_text_emb.emb.weight.dtype
-
-    new_text_emb = LowRankScaledEmbedding(
-        new_ko_vocab_size + 1, cfg.dim, zero_idx=cfg.zero_token_id
-    ).to(device=device, dtype=dtype)
-
-    new_text_linear = nn.Linear(cfg.dim, new_ko_vocab_size, bias=False).to(
-        device=device, dtype=dtype
-    )
-
-    new_dep_text_emb = LowRankScaledEmbedding(
-        new_ko_vocab_size + 1,
-        cfg.depformer_dim,
-        zero_idx=cfg.zero_token_id,
-        low_rank=cfg.depformer_low_rank_emb,
-    ).to(device=device, dtype=dtype)
-
-    with torch.no_grad():
-        for new_w, old_w in (
-            (new_text_emb.emb.weight, old_text_emb.emb.weight),
-            (new_text_linear.weight, old_text_linear.weight),
-            (new_dep_text_emb.emb.weight, old_dep_text_emb.emb.weight),
-        ):
-            w_f = old_w.float()
-            mean = float(w_f.mean().item())
-            raw_std = (
-                float(w_f.std(correction=0).item())
-                if w_f.numel() <= 1
-                else float(w_f.std().item())
-            )
-            std = 1e-4 if (math.isnan(raw_std) or raw_std < 1e-4) else raw_std
-            nn.init.normal_(new_w, mean=mean, std=std)
-
-    if preserve_special_tokens:
-        with torch.no_grad():
-            for tok_id in (cfg.text_eos_id, cfg.text_pad_id):
-                if tok_id < old_text_emb.emb.num_embeddings:
-                    new_text_emb.emb.weight[tok_id].copy_(old_text_emb.emb.weight[tok_id])
-                if tok_id < old_dep_text_emb.emb.num_embeddings:
-                    new_dep_text_emb.emb.weight[tok_id].copy_(old_dep_text_emb.emb.weight[tok_id])
-                if tok_id < old_text_linear.out_features:
-                    new_text_linear.weight[tok_id].copy_(old_text_linear.weight[tok_id])
-
-            if old_bos_id < old_text_emb.emb.num_embeddings:
-                new_text_emb.emb.weight[new_bos_id].copy_(old_text_emb.emb.weight[old_bos_id])
-            if old_bos_id < old_dep_text_emb.emb.num_embeddings:
-                new_dep_text_emb.emb.weight[new_bos_id].copy_(
-                    old_dep_text_emb.emb.weight[old_bos_id]
-                )
-
-    if (
-        old_dep_text_emb.low_rank_proj is not None
-        and new_dep_text_emb.low_rank_proj is not None
-    ):
-        with torch.no_grad():
-            new_dep_text_emb.low_rank_proj.weight.copy_(
-                old_dep_text_emb.low_rank_proj.weight
-            )
-
-    model.text_emb = new_text_emb
-    model.text_linear = new_text_linear
-    model.depformer_text_emb = new_dep_text_emb
-
-    return model

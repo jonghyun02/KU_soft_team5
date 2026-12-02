@@ -16,7 +16,12 @@ from typing import Any, Callable, List, Optional, Sequence, Tuple
 import torch
 from torch.utils.data import DataLoader
 
-from libs.config import EDarchConfig
+from libs.config import (
+    DEFAULT_MIMI_MODEL,
+    DEFAULT_PRETRAINED_LLM,
+    DEFAULT_SRC_AUDIO_ENCODER,
+    EDarchConfig,
+)
 from libs.env import add_env_cli_args, atomic_torch_save, ensure_venv_and_reexec, setup_device
 from libs.grpo import (
     _average_metric_dicts,
@@ -47,6 +52,7 @@ from libs.training import (
     PreprocessedPtDataset,
     _GLOBAL_PT_CACHE,
     _evaluate_sft_validation,
+    _unpack_sft_batch,
     build_korean_decode_fn,
     discover_spm_tokenizer_path,
     enforce_checkpoint_cache_limit,
@@ -161,10 +167,96 @@ def build_sampling_train_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cp_loc", "--cp-loc", dest="cp_loc", type=Path, required=True, help="에폭마다 가중치 체크포인트를 저장할 폴더 경로 (최대 5개 캐시 유지)")
     parser.add_argument("--save_loc", "--save-loc", "--save-path", dest="save_loc", type=Path, required=True, help="최소 손실(Best) 가중치(.pt) 저장 파일 또는 폴더 경로")
     parser.add_argument("--val_loc", "--val-loc", "--val-data-dir", dest="val_loc", type=Path, default=None, help="검증 데이터셋 경로")
-    parser.add_argument("--tokenizer", "--sp-model", dest="sp_model", type=Path, default=None, help="실시간 번역 프리뷰 및 GRPO BLEU 평가용 SentencePiece 모델 경로")
+    parser.add_argument(
+        "--tokenizer",
+        "--sp-model",
+        dest="sp_model",
+        type=Path,
+        default=None,
+        help="실시간 번역 프리뷰 및 GRPO BLEU 평가용 토크나이저 경로 (미지정 시 edarch_tokenizer.json 또는 LLM 토크나이저 자동 사용)",
+    )
 
-    parser.add_argument("--preset", choices=("1b", "2b"), default="1b", help="모델 프리셋 (기본값: 1b)")
-    parser.add_argument("--ko-vocab-size", type=int, default=32000, help="한국어 어휘 크기 (기본값: 32000)")
+    parser.add_argument(
+        "--llm_backbone",
+        "--llm-backbone",
+        dest="llm_backbone",
+        type=str,
+        default=DEFAULT_PRETRAINED_LLM,
+        help=f"사전학습 영·한 HuggingFace LLM 백본 ID 또는 로컬 경로 (기본값: {DEFAULT_PRETRAINED_LLM})",
+    )
+    parser.add_argument(
+        "--src_audio_encoder",
+        "--src-audio-encoder",
+        dest="src_audio_encoder",
+        type=str,
+        default=DEFAULT_SRC_AUDIO_ENCODER,
+        help=f"영어 인식용 사전학습 Block-Causal Whisper 인코더 ID 또는 경로 (기본값: {DEFAULT_SRC_AUDIO_ENCODER})",
+    )
+    parser.add_argument(
+        "--init_mimi_codebooks",
+        "--init-mimi-codebooks",
+        dest="init_mimi_codebooks",
+        type=str,
+        default=DEFAULT_MIMI_MODEL,
+        help=f"타깃 한국어 audio_embs 초기화용 사전학습 Mimi 모델 ID (필수, 기본값: {DEFAULT_MIMI_MODEL})",
+    )
+    parser.add_argument(
+        "--num_codebooks",
+        "--num-codebooks",
+        dest="num_codebooks",
+        type=int,
+        choices=(8, 16),
+        default=8,
+        help="타깃 한국어 Mimi 코드북 수 Q (기본값: 8)",
+    )
+    parser.add_argument(
+        "--init_from",
+        "--init-from",
+        dest="init_from",
+        type=Path,
+        default=None,
+        help="기존 EDarch 체크포인트에서 가중치 초기화",
+    )
+    parser.add_argument(
+        "--freeze_llm_epochs",
+        "--freeze-llm-epochs",
+        dest="freeze_llm_epochs",
+        type=int,
+        default=1,
+        help="Stage 1a 어댑터/Depformer 워밍업 동안 LLM·Whisper를 동결할 에폭 수 (기본값: 1)",
+    )
+    parser.add_argument(
+        "--llm_lr_scale",
+        "--llm-lr-scale",
+        dest="llm_lr_scale",
+        type=float,
+        default=0.15,
+        help="사전학습 LLM 백본 차등 학습률 배율 (기본값: 0.15)",
+    )
+    parser.add_argument(
+        "--src_audio_chunk_frames",
+        "--src-audio-chunk-frames",
+        dest="src_audio_chunk_frames",
+        type=int,
+        default=4,
+        help="Block-Causal Whisper 청크 크기(12.5Hz 프레임 수, 기본값: 4 = 320ms)",
+    )
+    parser.add_argument(
+        "--unfreeze_audio_encoder_layers",
+        "--unfreeze-audio-encoder-layers",
+        dest="unfreeze_audio_encoder_layers",
+        type=int,
+        default=2,
+        help="Stage 1b 전체 SFT 시 미세조정할 Whisper 상위 층 개수 (0이면 완전 동결, 기본값: 2)",
+    )
+    parser.add_argument(
+        "--audio_encoder_lr_scale",
+        "--audio-encoder-lr-scale",
+        dest="audio_encoder_lr_scale",
+        type=float,
+        default=0.05,
+        help="Whisper 미세조정 층 차등 학습률 배율 (기본값: 0.05)",
+    )
     parser.add_argument(
         "--sample_size",
         "--sample-size",
@@ -208,7 +300,6 @@ def build_sampling_train_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lr_cooldown", type=int, default=100, help="학습률 감쇠 후 유예 스텝 수")
     parser.add_argument("--no_grad_checkpointing", action="store_true", help="Gradient Checkpointing 비활성화")
     parser.add_argument("--no_bf16_weights", action="store_true", help="BF16 마스터 가중치 비활성화")
-    parser.add_argument("--train_on_source_audio", action="store_true", help="소스 오디오 보조 손실 활성화")
     parser.add_argument("--seed", type=int, default=42, help="랜덤 시드")
     return parser
 
@@ -246,6 +337,7 @@ def _run_stage1_sft(
     resumed_epoch_loss_sum = 0.0
     resume_opt_state = resume_sched_state = resume_scaler_state = None
     resume_optim_type: Optional[str] = None
+    resume_llm_frozen: Optional[bool] = None
     last_metrics: dict[str, float] = {}
 
     resume_candidate: Optional[Path] = None
@@ -263,13 +355,8 @@ def _run_stage1_sft(
         print(f"[Stage 1 SFT] 체크포인트에서 진행 상태 자동 복원: {resume_candidate}")
         ckpt = torch.load(resume_candidate, map_location="cpu", weights_only=True)
         cfg = EDarchConfig.from_dict(ckpt["config"])
-        if not args.train_on_source_audio:
-            cfg.train_on_source_audio = False
         model = EDarchModel(cfg)
-        if not cfg.train_on_source_audio:
-            model.load_state_dict_for_inference(ckpt["model_state_dict"])
-        else:
-            model.load_state_dict(ckpt["model_state_dict"])
+        model.load_state_dict(ckpt["model_state_dict"], strict=True)
 
         in_prog_ep = ckpt.get("in_progress_epoch")
         if in_prog_ep is not None and int(ckpt.get("completed_batches_in_epoch", 0)) > 0:
@@ -292,13 +379,34 @@ def _run_stage1_sft(
         resume_optim_type = ckpt.get("optim_type")
         resume_sched_state = ckpt.get("scheduler_state_dict")
         resume_scaler_state = ckpt.get("scaler_state_dict")
+        if "llm_backbone_frozen" in ckpt:
+            resume_llm_frozen = bool(ckpt["llm_backbone_frozen"])
         del ckpt
-    else:
-        cfg = EDarchConfig.from_preset(args.preset)
-        cfg.train_on_source_audio = bool(args.train_on_source_audio)
-        if args.ko_vocab_size is not None:
-            cfg.text_card = args.ko_vocab_size
+    elif args.init_from is not None:
+        if not args.init_from.exists():
+            raise FileNotFoundError(f"--init_from 체크포인트를 찾을 수 없습니다: {args.init_from}")
+        print(f"[Stage 1 SFT] 기존 체크포인트에서 초기 가중치 로드: {args.init_from}")
+        init_ckpt = torch.load(args.init_from, map_location="cpu", weights_only=True)
+        cfg = EDarchConfig.from_dict(init_ckpt["config"])
         model = EDarchModel(cfg)
+        model.load_state_dict(init_ckpt["model_state_dict"], strict=True)
+        del init_ckpt
+    else:
+        from libs.llm_backbone import load_edarch_pretrained
+
+        model, _ = load_edarch_pretrained(
+            llm_model_id=str(args.llm_backbone),
+            whisper_model_id=str(args.src_audio_encoder),
+            mimi_model_id=str(args.init_mimi_codebooks),
+            num_codebooks_per_stream=args.num_codebooks,
+            src_audio_chunk_frames=args.src_audio_chunk_frames,
+        )
+        cfg = model.cfg
+
+    resolved_sp = discover_spm_tokenizer_path(
+        args.sp_model, [args.src_loc, args.val_loc], prefer_hf=True
+    )
+    active_decode_fn = build_korean_decode_fn(resolved_sp, cfg) or decode_fn
 
     eff_batch_size, eff_grad_accum, eff_crop_frames, is_low_vram = resolve_t4_compatible_batch_plan(
         device=device,
@@ -327,8 +435,11 @@ def _run_stage1_sft(
 
     batches_per_epoch = max(1, math.ceil(eff_samples / eff_batch_size))
     updates_per_epoch = max(1, math.ceil(batches_per_epoch / eff_grad_accum))
-    total_updates = updates_per_epoch * max(1, args.epochs)
-    warmup_steps = max(10, min(250, int(total_updates * 0.05)))
+
+    freeze_llm_epochs = max(0, int(args.freeze_llm_epochs))
+    llm_lr_scale = float(args.llm_lr_scale)
+    unfreeze_ae_layers = int(args.unfreeze_audio_encoder_layers)
+    ae_lr_scale = float(args.audio_encoder_lr_scale)
 
     optim_type = resolve_optim_type(
         optim_arg="adamw",
@@ -336,24 +447,65 @@ def _run_stage1_sft(
         device=device,
         tag="SFT",
     )
-    optimizer = build_optimizer(
-        model=model, lr=args.lr, weight_decay=args.weight_decay, optim_type=optim_type, tag="SFT"
-    )
-    scheduler = build_warmup_cosine_scheduler(
-        optimizer,
-        total_updates=total_updates,
-        warmup_steps=warmup_steps,
-        min_total_ratio=args.lr_min_ratio,
-        mode="min",
-        patience=args.lr_patience,
-        epoch_patience=args.lr_epoch_patience,
-        factor=args.lr_factor,
-        threshold=args.lr_threshold,
-        cooldown=args.lr_cooldown,
-    )
     amp = resolve_amp_context(device=device, no_amp=False)
 
-    if resume_opt_state is not None:
+    def _build_sft_opt_and_sched(
+        is_frozen: bool, stage_epochs: int
+    ) -> Tuple[torch.optim.Optimizer, Any]:
+        trainable_p, total_p = model.set_training_stage_freeze(
+            freeze_llm=is_frozen,
+            unfreeze_audio_encoder_layers=(0 if is_frozen else unfreeze_ae_layers),
+            freeze_text_io=False,
+        )
+        stage_label = (
+            "Stage 1a 어댑터/Depformer 워밍업 (LLM·Whisper 동결)"
+            if is_frozen
+            else f"Stage 1b 전체 SFT (LLM 차등 LR + Whisper 상위 {unfreeze_ae_layers}층)"
+        )
+        print(
+            f"[SFT / {stage_label}] 학습 파라미터: {trainable_p / 1e6:.1f}M / {total_p / 1e6:.1f}M "
+            f"(proj/dep_lr={args.lr:.2e}, llm_lr={args.lr * llm_lr_scale:.2e}, "
+            f"whisper_lr={args.lr * ae_lr_scale:.2e})"
+        )
+        bb_ids = model.get_llm_backbone_param_ids(include_text_io=True)
+        ae_ids = model.get_audio_encoder_param_ids()
+        opt = build_optimizer(
+            model=model,
+            lr=args.lr,
+            weight_decay=args.weight_decay,
+            optim_type=optim_type,
+            tag="SFT",
+            backbone_param_ids=bb_ids,
+            backbone_lr_scale=llm_lr_scale,
+            audio_encoder_param_ids=ae_ids,
+            audio_encoder_lr_scale=ae_lr_scale,
+        )
+        st_updates = updates_per_epoch * max(1, stage_epochs)
+        st_warmup = max(10, min(250, int(st_updates * 0.05)))
+        sched = build_warmup_cosine_scheduler(
+            opt,
+            total_updates=st_updates,
+            warmup_steps=st_warmup,
+            min_total_ratio=args.lr_min_ratio,
+            mode="min",
+            patience=args.lr_patience,
+            epoch_patience=args.lr_epoch_patience,
+            factor=args.lr_factor,
+            threshold=args.lr_threshold,
+            cooldown=args.lr_cooldown,
+        )
+        return opt, sched
+
+    currently_frozen = start_epoch <= freeze_llm_epochs
+    init_stage_epochs = (
+        max(1, freeze_llm_epochs - start_epoch + 1)
+        if currently_frozen
+        else max(1, args.epochs - start_epoch + 1)
+    )
+    optimizer, scheduler = _build_sft_opt_and_sched(currently_frozen, init_stage_epochs)
+
+    can_restore_opt = (resume_llm_frozen is None) or (resume_llm_frozen == currently_frozen)
+    if resume_opt_state is not None and can_restore_opt:
         load_optimizer_state_safely(
             optimizer=optimizer,
             state_dict=resume_opt_state,
@@ -361,10 +513,12 @@ def _run_stage1_sft(
             current_optim_type=optim_type,
             tag="SFT",
         )
-        del resume_opt_state
-    if resume_sched_state is not None:
+    elif resume_opt_state is not None:
+        print("[Stage 1 SFT] LLM 동결 단계 전환 감지 -> 새 파라미터 그룹으로 옵티마이저/스케줄러를 초기화합니다.")
+    del resume_opt_state
+    if resume_sched_state is not None and can_restore_opt:
         scheduler.load_state_dict(resume_sched_state)
-        del resume_sched_state
+    del resume_sched_state
     if resume_scaler_state is not None and amp.scaler.is_enabled():
         amp.scaler.load_state_dict(resume_scaler_state)
     del resume_scaler_state
@@ -382,6 +536,7 @@ def _run_stage1_sft(
             default_sim_bin=cfg.num_speaker_sim_bins - 1,
             text_eos_id=cfg.text_eos_id,
             num_speaker_sim_bins=cfg.num_speaker_sim_bins,
+            expected_mel_bins=cfg.src_audio_num_mels,
         )
         val_dataloader = DataLoader(
             val_ds,
@@ -407,6 +562,7 @@ def _run_stage1_sft(
             "config": asdict(cfg),
             "stage": "sft_stage1",
             "codec_type": "external_mimi",
+            "llm_backbone_frozen": currently_frozen,
             "default_sim_bin": int(default_sim_bin),
             "seen_sim_bins": sorted(seen_sim_bins),
             "best_val_loss": best_val_loss,
@@ -432,6 +588,15 @@ def _run_stage1_sft(
     for epoch in range(start_epoch, args.epochs + 1):
         ep_t0 = time.perf_counter()
         _GLOBAL_PT_CACHE.clear()
+
+        should_freeze = epoch <= freeze_llm_epochs
+        if should_freeze != currently_frozen:
+            currently_frozen = should_freeze
+            rem_stage_epochs = max(1, args.epochs - epoch + 1)
+            del optimizer, scheduler
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            optimizer, scheduler = _build_sft_opt_and_sched(currently_frozen, rem_stage_epochs)
 
         if epoch == start_epoch and completed_batches_in_epoch > 0 and resumed_epoch_file_names:
             epoch_paths = [file_by_name[n] for n in resumed_epoch_file_names if n in file_by_name]
@@ -472,6 +637,7 @@ def _run_stage1_sft(
             text_eos_id=cfg.text_eos_id,
             num_speaker_sim_bins=cfg.num_speaker_sim_bins,
             random_crop_jitter=True,
+            expected_mel_bins=cfg.src_audio_num_mels,
         )
         train_loader = DataLoader(
             epoch_ds,
@@ -489,11 +655,14 @@ def _run_stage1_sft(
         num_steps = completed_batches_in_epoch
         accum_loss_sum, accum_loss_count = 0.0, 0
 
-        for rel_step, (codes, sim_bins) in enumerate(train_loader, start=1):
+        for rel_step, raw_batch in enumerate(train_loader, start=1):
+            codes, sim_bins, src_mel = _unpack_sft_batch(raw_batch)
             step = completed_batches_in_epoch + rel_step
             seen_sim_bins.update(int(x) for x in sim_bins.tolist())
             codes = codes.to(device, non_blocking=True)
             sim_bins = sim_bins.to(device, non_blocking=True)
+            if src_mel is not None:
+                src_mel = src_mel.to(device, non_blocking=True)
             is_last_batch = step >= total_num_batches
             accum_denom = (
                 max(1, total_num_batches - full_accum_batches)
@@ -510,6 +679,7 @@ def _run_stage1_sft(
                 cfg_dropout=args.cfg_dropout,
                 pad_text_weight=args.pad_text_weight,
                 enable_batch_aug=True,
+                src_mel=src_mel,
             )
 
             accum_loss_sum += metrics["loss"]
@@ -583,7 +753,7 @@ def _run_stage1_sft(
                 cfg=cfg,
                 device=device,
                 amp=amp,
-                decode_fn=decode_fn,
+                decode_fn=active_decode_fn,
                 max_samples=args.preview_samples,
                 tag=f"Stage 1 Epoch {epoch}",
             )
@@ -660,11 +830,10 @@ def _run_stage2_grpo(
         print(f"[Stage 2 GRPO] 기존 GRPO 체크포인트에서 자동 재개: {grpo_latest_cp}")
         ckpt = torch.load(grpo_latest_cp, map_location="cpu", weights_only=True)
         cfg = EDarchConfig.from_dict(ckpt["config"])
-        cfg.train_on_source_audio = False
         default_sim_bin = int(ckpt.get("default_sim_bin", cfg.num_speaker_sim_bins - 1))
         best_val_reward = float(ckpt.get("best_val_reward", float("-inf")))
         policy_model = EDarchModel(cfg)
-        policy_model.load_state_dict_for_inference(ckpt["model_state_dict"])
+        policy_model.load_state_dict(ckpt["model_state_dict"], strict=True)
         start_epoch = int(ckpt.get("epoch", 0)) + 1
         global_step = int(ckpt.get("global_step", 0))
         for fn in ckpt.get("used_file_names", []):
@@ -680,11 +849,15 @@ def _run_stage2_grpo(
         print(f"[Stage 2 GRPO] Stage 1 최적 가중치 로드: {sft_ckpt_path}")
         init_ckpt = torch.load(sft_ckpt_path, map_location="cpu", weights_only=True)
         cfg = EDarchConfig.from_dict(init_ckpt["config"])
-        cfg.train_on_source_audio = False
         default_sim_bin = int(init_ckpt.get("default_sim_bin", cfg.num_speaker_sim_bins - 1))
         policy_model = EDarchModel(cfg)
-        policy_model.load_state_dict_for_inference(init_ckpt["model_state_dict"])
+        policy_model.load_state_dict(init_ckpt["model_state_dict"], strict=True)
         del init_ckpt
+
+    grpo_sp = discover_spm_tokenizer_path(
+        args.sp_model, [args.src_loc, args.val_loc], prefer_hf=True
+    )
+    decode_fn = build_korean_decode_fn(grpo_sp, cfg) or decode_fn
 
     _, _, _, is_low_vram = resolve_t4_compatible_batch_plan(
         device, args.grpo_group_size, args.grpo_grad_accum, args.grpo_crop_src_frames, cfg.context_frames
@@ -693,7 +866,7 @@ def _run_stage2_grpo(
     ref_ckpt_src = sft_ckpt_path if sft_ckpt_path.exists() else grpo_latest_cp
     ref_ckpt = torch.load(ref_ckpt_src, map_location="cpu", weights_only=True)
     ref_model = EDarchModel(copy.deepcopy(cfg))
-    ref_model.load_state_dict_for_inference(ref_ckpt["model_state_dict"])
+    ref_model.load_state_dict(ref_ckpt["model_state_dict"], strict=True)
     del ref_ckpt
     ref_model.eval()
     for p in ref_model.parameters():
@@ -814,27 +987,39 @@ def _run_stage2_grpo(
                     continue
 
                 roll_gpu = rollout.rollout_codes
+                roll_mel_gpu = rollout.rollout_src_mel
                 bins_gpu = torch.full((eff_group_size,), prompt.sim_bin, dtype=torch.long, device=device)
                 with torch.no_grad():
                     with torch.amp.autocast(device_type=device.type, dtype=amp.dtype, enabled=amp.enabled):
                         old_lp = _move_seq_lp(
                             policy_model.compute_token_log_probs(
                                 roll_gpu, speaker_sim_bins=bins_gpu, temp_text=0.7, temp_audio=0.8,
-                                top_k_text=50, top_k_audio=250, eos_suppress_steps=rollout.eos_suppress_steps, cfg_coef=1.0
+                                top_k_text=50, top_k_audio=250, eos_suppress_steps=rollout.eos_suppress_steps,
+                                cfg_coef=1.0, src_mel=roll_mel_gpu,
                             ),
                             cpu_dev,
                         )
                     ref_codes = roll_gpu.to(ref_dev, non_blocking=True)
                     ref_bins = bins_gpu.to(ref_dev, non_blocking=True)
+                    ref_mel = roll_mel_gpu.to(ref_dev, non_blocking=True) if roll_mel_gpu is not None else None
                     with torch.amp.autocast(device_type=ref_dev.type, dtype=amp.dtype, enabled=(amp.enabled and ref_dev.type == "cuda")):
                         ref_lp = _move_seq_lp(
                             ref_model.compute_token_log_probs(
                                 ref_codes, speaker_sim_bins=ref_bins, temp_text=0.7, temp_audio=0.8,
-                                top_k_text=50, top_k_audio=250, eos_suppress_steps=rollout.eos_suppress_steps, cfg_coef=1.0
+                                top_k_text=50, top_k_audio=250, eos_suppress_steps=rollout.eos_suppress_steps,
+                                cfg_coef=1.0, src_mel=ref_mel,
                             ),
                             cpu_dev,
                         )
-                win_records.append((roll_gpu.detach().cpu(), bins_gpu.detach().cpu(), advantages.detach().cpu(), old_lp, ref_lp, rollout.eos_suppress_steps))
+                win_records.append((
+                    roll_gpu.detach().cpu(),
+                    bins_gpu.detach().cpu(),
+                    advantages.detach().cpu(),
+                    old_lp,
+                    ref_lp,
+                    rollout.eos_suppress_steps,
+                    roll_mel_gpu.detach().cpu() if roll_mel_gpu is not None else None,
+                ))
 
             if not win_records:
                 continue
@@ -843,7 +1028,8 @@ def _run_stage2_grpo(
             optimizer.zero_grad(set_to_none=True)
             win_pg_stats: List[dict[str, float]] = []
 
-            for codes_c, bins_c, adv_c, old_lp_c, ref_lp_c, sup_s in win_records:
+            for codes_c, bins_c, adv_c, old_lp_c, ref_lp_c, sup_s, mel_c in win_records:
+                mel_g = mel_c.to(device, non_blocking=True) if mel_c is not None else None
                 with torch.amp.autocast(device_type=device.type, dtype=amp.dtype, enabled=amp.enabled):
                     loss, pg_m = compute_grpo_loss(
                         policy_model=policy_model,
@@ -861,6 +1047,7 @@ def _run_stage2_grpo(
                         top_k_audio=250,
                         eos_suppress_steps=sup_s,
                         cfg_coef=1.0,
+                        src_mel=mel_g,
                     )
                     scaled = loss / float(accum_denom)
                 (amp.scaler.scale(scaled) if amp.scaler.is_enabled() else scaled).backward()
@@ -938,19 +1125,31 @@ def main() -> None:
     cp_dir, final_save, final_best, sft_save, sft_best, sft_latest_cp = _resolve_output_paths(args.cp_loc, args.save_loc)
     train_paths, val_paths = _resolve_train_and_val_files(args.src_loc, args.val_loc, args.max_val_samples, args.seed)
 
-    cfg_preview = EDarchConfig.from_preset(args.preset)
-    if args.ko_vocab_size is not None:
-        cfg_preview.text_card = args.ko_vocab_size
-    sp_path = discover_spm_tokenizer_path(args.sp_model, [args.src_loc, args.val_loc])
-    decode_fn = build_korean_decode_fn(sp_path, cfg_preview)
+    sp_path = discover_spm_tokenizer_path(
+        args.sp_model, [args.src_loc, args.val_loc], prefer_hf=True
+    )
+    decode_fn = None
+
+    if not str(args.llm_backbone or "").strip() or not str(args.src_audio_encoder or "").strip() or not str(args.init_mimi_codebooks or "").strip():
+        raise ValueError(
+            "풀 사전학습 하이브리드 모드 전용입니다: --llm_backbone, --src_audio_encoder, --init_mimi_codebooks가 모두 필요합니다."
+        )
 
     print("=" * 84)
     print(f"[SamplingTrain] 전체 학습 풀: {len(train_paths):,}개 | 검증 풀: {len(val_paths):,}개")
     print(
+        f"[SamplingTrain] 실행 모드: 풀 사전학습 하이브리드 "
+        f"(LLM={args.llm_backbone} + Whisper={args.src_audio_encoder} [{args.src_audio_chunk_frames * 80}ms] + Mimi={args.init_mimi_codebooks})"
+    )
+    print(
+        f"[SamplingTrain] 2단계 전략: Stage 1a 동결={args.freeze_llm_epochs}에폭 -> "
+        f"Stage 1b 차등 LR (LLM x{args.llm_lr_scale}, Whisper 상위 {args.unfreeze_audio_encoder_layers}층 x{args.audio_encoder_lr_scale})"
+    )
+    print(
         f"[SamplingTrain] Stage 1 SFT: 에폭당 비복원 {min(len(train_paths), args.sample_size):,}개 x {args.epochs}에폭 "
         f"(pad_weight={args.pad_text_weight:.2f}, 캐시 상한={MAX_CACHE_LIMIT}개)"
     )
-    print(f"[SamplingTrain] 토크나이저 프리뷰: {sp_path if sp_path is not None else '미연결 (토큰 ID로 출력)'}")
+    print(f"[SamplingTrain] 토크나이저 프리뷰: {sp_path if sp_path is not None else args.llm_backbone}")
     print(f"[SamplingTrain] 에폭별 체크포인트 폴더: {cp_dir} (최근 {MAX_CACHE_LIMIT}개 자동 캐싱)")
     print(f"[SamplingTrain] 최소 손실(Best) 가중치 : {final_save} (기존 저장본 손실이 더 작으면 기존 유지)")
     print("=" * 84)

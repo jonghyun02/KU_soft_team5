@@ -11,6 +11,11 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+from libs.config import (
+    DEFAULT_MIMI_MODEL,
+    DEFAULT_PRETRAINED_LLM,
+    DEFAULT_SRC_AUDIO_ENCODER,
+)
 from libs.env import (
     PROJECT_DIR,
     add_env_cli_args,
@@ -189,6 +194,18 @@ def build_train_16gb_parser() -> argparse.ArgumentParser:
 
     parser.add_argument("--preset", choices=("1b", "2b"), default="1b", help="모델 프리셋 (16GB 권장: 1b)")
     parser.add_argument("--ko-vocab-size", type=int, default=32000, help="한국어 어휘 크기 (기본값: 32000)")
+
+    # 사전학습 하이브리드 구조(laptop 가지)에서 sampling_train._run_stage1_sft 가 읽는 인자 — 기본값은 sampling_train.py 와 동일
+    parser.add_argument("--llm_backbone", "--llm-backbone", dest="llm_backbone", type=str, default=DEFAULT_PRETRAINED_LLM, help=f"사전학습 영·한 LLM 백본 ID 또는 로컬 경로 (기본값: {DEFAULT_PRETRAINED_LLM})")
+    parser.add_argument("--src_audio_encoder", "--src-audio-encoder", dest="src_audio_encoder", type=str, default=DEFAULT_SRC_AUDIO_ENCODER, help=f"Block-Causal Whisper 인코더 ID 또는 경로 (기본값: {DEFAULT_SRC_AUDIO_ENCODER})")
+    parser.add_argument("--init_mimi_codebooks", "--init-mimi-codebooks", dest="init_mimi_codebooks", type=str, default=DEFAULT_MIMI_MODEL, help=f"타깃 한국어 audio_embs 초기화용 Mimi 모델 ID (기본값: {DEFAULT_MIMI_MODEL})")
+    parser.add_argument("--num_codebooks", "--num-codebooks", dest="num_codebooks", type=int, choices=(8, 16), default=8, help="타깃 한국어 Mimi 코드북 수 Q (기본값: 8)")
+    parser.add_argument("--init_from", "--init-from", dest="init_from", type=Path, default=None, help="기존 EDarch 체크포인트에서 가중치 초기화")
+    parser.add_argument("--freeze_llm_epochs", "--freeze-llm-epochs", dest="freeze_llm_epochs", type=int, default=1, help="Stage 1a 동안 LLM·Whisper를 동결할 에폭 수 (기본값: 1)")
+    parser.add_argument("--llm_lr_scale", "--llm-lr-scale", dest="llm_lr_scale", type=float, default=0.15, help="LLM 백본 차등 학습률 배율 (기본값: 0.15)")
+    parser.add_argument("--src_audio_chunk_frames", "--src-audio-chunk-frames", dest="src_audio_chunk_frames", type=int, default=4, help="Whisper 청크 크기(12.5Hz 프레임 수, 기본값: 4 = 320ms)")
+    parser.add_argument("--unfreeze_audio_encoder_layers", "--unfreeze-audio-encoder-layers", dest="unfreeze_audio_encoder_layers", type=int, default=2, help="Stage 1b 때 미세조정할 Whisper 상위 층 수 (기본값: 2)")
+    parser.add_argument("--audio_encoder_lr_scale", "--audio-encoder-lr-scale", dest="audio_encoder_lr_scale", type=float, default=0.05, help="Whisper 미세조정 층 차등 학습률 배율 (기본값: 0.05)")
     parser.add_argument(
         "--sample_size",
         "--sample-size",
@@ -271,12 +288,12 @@ def _print_16gb_hardware_banner(device, args: argparse.Namespace) -> None:
     else:
         print("[16GB-Trainer] 실행 디바이스: CPU 전용 모드")
 
-    src_loss_label = "ON (1.77B)" if args.train_on_source_audio else "OFF (1.40B, VRAM 약 2.5GB 절감)"
     gc_label = "OFF" if args.no_grad_checkpointing else "ON"
     opt_label = "AdamW8bit (Windows WDDM 최적화)" if os.name == "nt" else "PagedAdamW8bit"
+    print(f"[16GB-Trainer] 메모리 최적화: {opt_label} | GradCheckpointing={gc_label}")
     print(
-        f"[16GB-Trainer] 메모리 최적화: {opt_label} | GradCheckpointing={gc_label} | "
-        f"SourceAudioLoss={src_loss_label}"
+        f"[16GB-Trainer] 사전학습 구성: LLM={args.llm_backbone} + Whisper={args.src_audio_encoder} "
+        f"+ Mimi={args.init_mimi_codebooks} (Q={args.num_codebooks})"
     )
     print(
         f"[16GB-Trainer] SFT 배치 플랜: micro_batch={args.batch_size}, grad_accum={args.grad_accum_steps} "
@@ -380,11 +397,9 @@ def _run_dataset_16gb_pipeline(args: argparse.Namespace) -> None:
     """전처리된 `.pt` 데이터셋을 사용하여 16GB VRAM 맞춤형 Stage 1 SFT + Stage 2 GRPO 파이프라인을 구동합니다."""
     import torch
 
-    from libs.config import EDarchConfig
     from libs.env import setup_device
     from libs.training import (
         MAX_CACHE_LIMIT,
-        build_korean_decode_fn,
         discover_spm_tokenizer_path,
     )
     from sampling_train import (
@@ -427,11 +442,10 @@ def _run_dataset_16gb_pipeline(args: argparse.Namespace) -> None:
         args.src_loc, args.val_loc, args.max_val_samples, args.seed
     )
 
-    cfg_preview = EDarchConfig.from_preset(args.preset)
-    if args.ko_vocab_size is not None:
-        cfg_preview.text_card = args.ko_vocab_size
-    sp_path = discover_spm_tokenizer_path(args.sp_model, [args.src_loc, args.val_loc])
-    decode_fn = build_korean_decode_fn(sp_path, cfg_preview)
+    # 사전학습 하이브리드 구조에는 1b/2b 프리셋이 없음 — sampling_train.py 본체와 같은 방식으로 토크나이저만 찾고,
+    # 번역 프리뷰 디코더는 _run_stage1_sft 가 실제 모델 cfg 로 직접 만든다.
+    sp_path = discover_spm_tokenizer_path(args.sp_model, [args.src_loc, args.val_loc], prefer_hf=True)
+    decode_fn = None
 
     print(f"[16GB-Trainer] 전체 학습 풀: {len(train_paths):,}개 | 검증 풀: {len(val_paths):,}개")
     print(
@@ -524,6 +538,12 @@ def main() -> None:
     parser = build_train_16gb_parser()
     args = parser.parse_args()
     _normalize_stage_flags(args)
+    if args.demo:
+        # laptop 가지의 사전학습 하이브리드 구조는 libs.training / libs.grpo 에서 합성 데이터 학습을 없앴다(--data-dir 필수).
+        parser.error(
+            "--demo(합성 데이터) 모드는 현재 사전학습 하이브리드 구조에서 지원되지 않습니다. "
+            "--src-loc 로 전처리된 .pt 데이터 폴더를 지정하세요."
+        )
 
     ensure_venv_and_reexec(
         script_path=Path(__file__),

@@ -79,28 +79,86 @@ def resolve_optim_type(
     return resolved
 
 
-def build_adamw_param_groups(model: nn.Module, weight_decay: float) -> list[dict]:
-    """임베딩 및 1차원 정규화 가중치를 Weight Decay에서 제외한 AdamW 파라미터 그룹을 구성합니다."""
+def build_adamw_param_groups(
+    model: nn.Module,
+    weight_decay: float,
+    base_lr: Optional[float] = None,
+    backbone_param_ids: Optional[set[int]] = None,
+    backbone_lr_scale: float = 1.0,
+    audio_encoder_param_ids: Optional[set[int]] = None,
+    audio_encoder_lr_scale: float = 1.0,
+) -> list[dict]:
+    """임베딩·1차원 정규화 가중치를 Weight Decay에서 제외하고, 사전학습 LLM·Whisper 인코더별 차등 학습률 그룹을 구성합니다."""
     no_decay_ids: set[int] = set()
     for module in model.modules():
         if isinstance(module, nn.Embedding):
             for p in module.parameters(recurse=False):
                 no_decay_ids.add(id(p))
 
-    decay_params = []
-    no_decay_params = []
+    bb_ids = backbone_param_ids or set()
+    ae_ids = audio_encoder_param_ids or set()
+    use_diff_lr = base_lr is not None and (
+        (len(bb_ids) > 0 and abs(float(backbone_lr_scale) - 1.0) > 1e-6)
+        or (len(ae_ids) > 0 and abs(float(audio_encoder_lr_scale) - 1.0) > 1e-6)
+    )
+
+    if not use_diff_lr:
+        decay_params = []
+        no_decay_params = []
+        for p in model.parameters():
+            if not p.requires_grad:
+                continue
+            if p.ndim < 2 or id(p) in no_decay_ids:
+                no_decay_params.append(p)
+            else:
+                decay_params.append(p)
+        groups: list[dict] = []
+        if decay_params:
+            groups.append({"params": decay_params, "weight_decay": weight_decay})
+        if no_decay_params:
+            groups.append({"params": no_decay_params, "weight_decay": 0.0})
+        return groups
+
+    assert base_lr is not None
+    tier_lrs = {
+        "head": float(base_lr),
+        "llm": float(base_lr) * float(backbone_lr_scale),
+        "audio_enc": float(base_lr) * float(audio_encoder_lr_scale),
+    }
+    buckets: dict[tuple[str, bool], list[nn.Parameter]] = {
+        ("head", True): [],
+        ("head", False): [],
+        ("llm", True): [],
+        ("llm", False): [],
+        ("audio_enc", True): [],
+        ("audio_enc", False): [],
+    }
     for p in model.parameters():
         if not p.requires_grad:
             continue
-        if p.ndim < 2 or id(p) in no_decay_ids:
-            no_decay_params.append(p)
+        is_decay = not (p.ndim < 2 or id(p) in no_decay_ids)
+        pid = id(p)
+        if pid in ae_ids:
+            tier = "audio_enc"
+        elif pid in bb_ids:
+            tier = "llm"
         else:
-            decay_params.append(p)
+            tier = "head"
+        buckets[(tier, is_decay)].append(p)
 
-    return [
-        {"params": decay_params, "weight_decay": weight_decay},
-        {"params": no_decay_params, "weight_decay": 0.0},
-    ]
+    groups = []
+    for tier in ("head", "llm", "audio_enc"):
+        for is_decay in (True, False):
+            plist = buckets[(tier, is_decay)]
+            if plist:
+                groups.append(
+                    {
+                        "params": plist,
+                        "weight_decay": weight_decay if is_decay else 0.0,
+                        "lr": tier_lrs[tier],
+                    }
+                )
+    return groups
 
 
 def build_optimizer(
@@ -110,9 +168,23 @@ def build_optimizer(
     optim_type: str = "adamw",
     auto_install_bnb: bool = True,
     tag: str = "Train",
+    backbone_param_ids: Optional[set[int]] = None,
+    backbone_lr_scale: float = 1.0,
+    audio_encoder_param_ids: Optional[set[int]] = None,
+    audio_encoder_lr_scale: float = 1.0,
 ) -> torch.optim.Optimizer:
     """지정된 종류('adamw', 'adamw8bit', 'paged_adamw8bit')에 맞는 최적화기를 생성해 반환합니다."""
-    param_groups = build_adamw_param_groups(model, weight_decay=weight_decay)
+    param_groups = build_adamw_param_groups(
+        model,
+        weight_decay=weight_decay,
+        base_lr=lr,
+        backbone_param_ids=backbone_param_ids,
+        backbone_lr_scale=backbone_lr_scale,
+        audio_encoder_param_ids=audio_encoder_param_ids,
+        audio_encoder_lr_scale=audio_encoder_lr_scale,
+    )
+    if not param_groups:
+        raise ValueError("학습 가능한 파라미터(requires_grad=True)가 하나도 없습니다.")
     if optim_type == "adamw":
         return torch.optim.AdamW(param_groups, lr=lr)
 
@@ -140,7 +212,13 @@ def build_optimizer(
         if optim_type == "paged_adamw8bit"
         else bnb.optim.AdamW8bit
     )
-    print(f"[{tag}] VRAM 절약형 8-bit 옵티마이저 활성화: {opt_cls.__name__} (lr={lr:.2e})")
+    extras: list[str] = []
+    if backbone_param_ids and abs(backbone_lr_scale - 1.0) > 1e-6:
+        extras.append(f"llm_lr={lr * backbone_lr_scale:.2e}")
+    if audio_encoder_param_ids and abs(audio_encoder_lr_scale - 1.0) > 1e-6:
+        extras.append(f"whisper_lr={lr * audio_encoder_lr_scale:.2e}")
+    diff_msg = (", " + ", ".join(extras)) if extras else ""
+    print(f"[{tag}] VRAM 절약형 8-bit 옵티마이저 활성화: {opt_cls.__name__} (lr={lr:.2e}{diff_msg})")
     return opt_cls(param_groups, lr=lr)
 
 
